@@ -1,10 +1,10 @@
 #define MyAppName "Noor-ul-Hifz"
-#define MyAppVersion "2.0.0"
+#define MyAppVersion "4.2.2"
 #define MyAppPublisher "ALI QURESHI"
 #define MyAppExeName "Noor-ul-Hifz.exe"
 
 [Setup]
-AppId={{A7C6B2F1-8B47-4E5E-9B5D-NOORULHIFZ20}}
+AppId={{A7C6B2F1-8B47-4E5E-9B5D-NOORULHIFZ422}}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppPublisher={#MyAppPublisher}
@@ -13,8 +13,7 @@ DefaultDirName={autopf}\Noor-ul-Hifz
 DefaultGroupName={#MyAppName}
 
 OutputDir=release
-OutputBaseFilename=Noor-ul-Hifz-Setup-2.0
-
+OutputBaseFilename=Noor-ul-Hifz-Setup-4.2.2
 
 Compression=lzma
 SolidCompression=yes

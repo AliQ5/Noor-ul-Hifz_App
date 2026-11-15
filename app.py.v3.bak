@@ -1,0 +1,1231 @@
+import sqlite3, re, os, sys, shutil, logging
+from pathlib import Path
+from datetime import datetime, date
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox
+from openpyxl import load_workbook, Workbook
+
+APP_DIR = Path(__file__).resolve().parent
+
+def app_data_dir():
+    # IMPORTANT: PyInstaller --onefile extracts the EXE to a temporary folder.
+    # Never store the SQLite database beside __file__ when running frozen.
+    if getattr(sys, 'frozen', False):
+        root = Path(os.environ.get('LOCALAPPDATA') or Path.home() / 'AppData' / 'Local')
+        return root / 'Noor-ul-Hifz'
+    return APP_DIR / 'data'
+
+DATA_DIR = app_data_dir()
+DB_PATH  = DATA_DIR / 'student_logs.db'
+LOG_DIR  = DATA_DIR / 'logs'
+LOG_PATH = LOG_DIR  / 'app.log'
+
+# Defaults seeded on first run — everything is editable via App Settings afterwards
+DEFAULT_CATEGORIES = [
+    ('absent',  'غیر حاضری',    0, 4, 7),
+    ('takheer', 'تاخیر',        1, 11, 22),
+    ('sabaq',   'سبق کا ناغہ',  2, 26, 39),
+    ('sabaqi',  'سبقی کا ناغہ', 3, 43, 54),
+    ('manzil',  'منزل کا ناغہ', 4, 58, 69),
+]
+DEFAULT_IMPORT_SETTINGS = {
+    'sheet_name':   'یومیہ رپورٹ',
+    'date_cell':    'G1',
+    'id_columns':   'B,F',
+    'name_columns': 'C,G',
+}
+
+# Visual language is intentionally aligned with the Noor-ul-Hifz website:
+# warm white surfaces, deep ink typography, restrained blue accents and generous space.
+LIGHT = {
+    'bg': '#F6F4EF', 'surface': '#FFFDF9', 'surface2': '#F0EEE8',
+    'border': '#E4E0D8', 'text': '#17232D', 'muted': '#737B82',
+    'accent': '#4776D8', 'accent_dark': '#345EB6', 'accent_soft': '#EAF0FC',
+    'success': '#2F8061', 'danger': '#C95555', 'warning': '#B98232',
+    'sidebar': '#FBFAF6', 'sidebar_hover': '#F0EEE8', 'table_head': '#F3F1EC',
+    'chip': '#ECE9E2', 'ink_soft': '#D9D5CC'
+}
+DARK = {
+    'bg': '#11171D', 'surface': '#171E25', 'surface2': '#1D252D',
+    'border': '#2A343D', 'text': '#F5F2EA', 'muted': '#9AA3AA',
+    'accent': '#7198E8', 'accent_dark': '#5D82CF', 'accent_soft': '#202D43',
+    'success': '#55A986', 'danger': '#E27878', 'warning': '#D5A653',
+    'sidebar': '#141A20', 'sidebar_hover': '#1D252D', 'table_head': '#1B232B',
+    'chip': '#20282F', 'ink_soft': '#34404A'
+}
+
+# ── Logging ──────────────────────────────────────────────────────
+
+def setup_logging():
+    """Initialise file-based error logging to LOG_PATH."""
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        logging.basicConfig(
+            filename=str(LOG_PATH), level=logging.ERROR,
+            format='%(asctime)s %(levelname)s: %(message)s',
+            datefmt='%Y-%m-%d %H:%M:%S')
+    except Exception:
+        pass
+
+def log_error(context, exc):
+    """Log an exception to the log file and return a user-friendly string."""
+    try:
+        logging.exception('[%s] %s: %s', context, type(exc).__name__, exc)
+    except Exception:
+        pass
+    return f'{context}: {type(exc).__name__}: {exc}'
+
+# ── Helpers ──────────────────────────────────────────────────────
+
+def norm(v):
+    if v is None:
+        return ''
+    s = str(v).strip()
+    return s[:-2] if re.fullmatch(r'-?\d+\.0', s) else s
+
+
+def conn():
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    c = sqlite3.connect(DB_PATH)
+    c.row_factory = sqlite3.Row
+    return c
+
+# ── Database initialisation ──────────────────────────────────────
+
+DB_VERSION = 2
+
+def init_db():
+    with conn() as c:
+        c.execute('CREATE TABLE IF NOT EXISTS db_version(version INTEGER NOT NULL)')
+        row = c.execute('SELECT version FROM db_version').fetchone()
+        if not row:
+            c.execute('INSERT INTO db_version(version) VALUES(?)', (DB_VERSION,))
+
+        c.execute('''CREATE TABLE IF NOT EXISTS daily_logs(
+            log_date TEXT, student_id TEXT, student_name TEXT DEFAULT '',
+            absent INTEGER DEFAULT 0, takheer INTEGER DEFAULT 0,
+            sabaq INTEGER DEFAULT 0, sabaqi INTEGER DEFAULT 0,
+            manzil INTEGER DEFAULT 0, created_at TEXT,
+            PRIMARY KEY(log_date, student_id))''')
+        c.execute('''CREATE TABLE IF NOT EXISTS students(
+            student_id TEXT PRIMARY KEY, student_name TEXT DEFAULT '',
+            updated_at TEXT)''')
+
+        # Dynamic category and settings tables
+        c.execute('''CREATE TABLE IF NOT EXISTS categories(
+            key TEXT PRIMARY KEY, label TEXT NOT NULL,
+            sort_order INTEGER DEFAULT 0,
+            start_row INTEGER DEFAULT 0, end_row INTEGER DEFAULT 0,
+            active INTEGER DEFAULT 1, created_at TEXT)''')
+        c.execute('''CREATE TABLE IF NOT EXISTS app_settings(
+            key TEXT PRIMARY KEY, value TEXT)''')
+
+        # Seed default categories on first run
+        if not c.execute('SELECT COUNT(*) n FROM categories').fetchone()['n']:
+            now = datetime.now().isoformat(timespec='seconds')
+            for key, label, order, sr, er in DEFAULT_CATEGORIES:
+                c.execute('''INSERT INTO categories
+                    (key,label,sort_order,start_row,end_row,active,created_at)
+                    VALUES(?,?,?,?,?,1,?)''', (key, label, order, sr, er, now))
+
+        # Seed default import settings
+        for k, v in DEFAULT_IMPORT_SETTINGS.items():
+            c.execute('INSERT OR IGNORE INTO app_settings(key,value) VALUES(?,?)', (k, v))
+
+        # Ensure daily_logs has a column for every known category
+        existing = {info[1] for info in c.execute('PRAGMA table_info(daily_logs)').fetchall()}
+        for cat in c.execute('SELECT key FROM categories').fetchall():
+            if cat['key'] not in existing:
+                c.execute(f'ALTER TABLE daily_logs ADD COLUMN "{cat["key"]}" INTEGER DEFAULT 0')
+
+        if row and row['version'] < DB_VERSION:
+            c.execute('UPDATE db_version SET version=?', (DB_VERSION,))
+
+
+def migrate_legacy_db():
+    """Copy the portable DB to the AppData location on first frozen run."""
+    if not getattr(sys, 'frozen', False):
+        return None
+    legacy = APP_DIR / 'data' / 'student_logs.db'
+    if legacy.exists() and not DB_PATH.exists():
+        try:
+            DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+            DB_PATH.write_bytes(legacy.read_bytes())
+        except Exception as exc:
+            return log_error('migrate_legacy_db', exc)
+    return None
+
+# ── Category helpers ─────────────────────────────────────────────
+
+def get_categories(active_only=True):
+    """Return categories as list of dicts, ordered by sort_order."""
+    q = 'SELECT * FROM categories'
+    if active_only:
+        q += ' WHERE active=1'
+    q += ' ORDER BY sort_order'
+    with conn() as c:
+        return [dict(r) for r in c.execute(q).fetchall()]
+
+def get_category_keys(active_only=True):
+    return [cat['key'] for cat in get_categories(active_only)]
+
+def get_category_labels(active_only=True):
+    return {cat['key']: cat['label'] for cat in get_categories(active_only)}
+
+
+def add_category(key, label, start_row=0, end_row=0):
+    """Add or re-activate a category.  Also adds the column to daily_logs."""
+    key = re.sub(r'[^a-z0-9_]', '_', key.lower().strip())
+    if not key:
+        raise ValueError('Category key cannot be empty.')
+    reserved = {'log_date','student_id','student_name','created_at',
+                'key','label','value','version','active','sort_order',
+                'start_row','end_row','updated_at'}
+    if key in reserved:
+        raise ValueError(f'"{key}" is a reserved name.')
+    with conn() as c:
+        existing = c.execute('SELECT * FROM categories WHERE key=?', (key,)).fetchone()
+        if existing:
+            c.execute('UPDATE categories SET active=1,label=?,start_row=?,end_row=? WHERE key=?',
+                      (label, start_row, end_row, key))
+        else:
+            mx = c.execute('SELECT COALESCE(MAX(sort_order),0) m FROM categories').fetchone()['m']
+            now = datetime.now().isoformat(timespec='seconds')
+            c.execute('''INSERT INTO categories(key,label,sort_order,start_row,end_row,active,created_at)
+                VALUES(?,?,?,?,?,1,?)''', (key, label, mx + 1, start_row, end_row, now))
+        cols = {info[1] for info in c.execute('PRAGMA table_info(daily_logs)').fetchall()}
+        if key not in cols:
+            c.execute(f'ALTER TABLE daily_logs ADD COLUMN "{key}" INTEGER DEFAULT 0')
+    return key
+
+
+def deactivate_category(key):
+    with conn() as c:
+        n = c.execute('SELECT COUNT(*) n FROM categories WHERE active=1').fetchone()['n']
+        if n <= 1:
+            raise ValueError('Cannot remove the last active category.')
+        c.execute('UPDATE categories SET active=0 WHERE key=?', (key,))
+
+
+def update_category(key, **kw):
+    with conn() as c:
+        for col in ('label', 'start_row', 'end_row'):
+            if col in kw:
+                c.execute(f'UPDATE categories SET {col}=? WHERE key=?', (kw[col], key))
+
+# ── Import settings ──────────────────────────────────────────────
+
+def get_import_settings():
+    with conn() as c:
+        return {r['key']: r['value']
+                for r in c.execute('SELECT * FROM app_settings').fetchall()}
+
+def save_import_setting(key, value):
+    with conn() as c:
+        c.execute('INSERT OR REPLACE INTO app_settings(key,value) VALUES(?,?)', (key, value))
+
+# ── Record helpers ───────────────────────────────────────────────
+
+def get_records_for_date(log_date):
+    with conn() as c:
+        return c.execute(
+            'SELECT COUNT(*) n FROM daily_logs WHERE log_date=?', (log_date,)
+        ).fetchone()['n']
+
+
+def backup_database(dest_path=None):
+    if not DB_PATH.exists():
+        raise FileNotFoundError('No database file to back up.')
+    if dest_path is None:
+        ts = datetime.now().strftime('%Y%m%d_%H%M%S')
+        dest_path = DB_PATH.parent / f'student_logs_backup_{ts}.db'
+    shutil.copy2(DB_PATH, dest_path)
+    return Path(dest_path)
+
+
+def delete_student_full(sid):
+    """Delete a student from the directory and all their daily log records."""
+    with conn() as c:
+        c.execute('DELETE FROM daily_logs WHERE student_id=?', (sid,))
+        c.execute('DELETE FROM students WHERE student_id=?', (sid,))
+
+
+def delete_student_logs(sid):
+    """Delete all daily log records for a student (keep student directory entry)."""
+    with conn() as c:
+        c.execute('DELETE FROM daily_logs WHERE student_id=?', (sid,))
+
+
+def delete_single_log(sid, log_date):
+    """Delete a single daily log record."""
+    with conn() as c:
+        c.execute('DELETE FROM daily_logs WHERE student_id=? AND log_date=?', (sid, log_date))
+
+# ── Data operations ──────────────────────────────────────────────
+
+def read_report(path):
+    """Parse a daily Excel report using configurable import settings and categories."""
+    settings   = get_import_settings()
+    categories = get_categories()
+    cat_keys   = [c['key'] for c in categories]
+
+    sheet_name = settings.get('sheet_name', 'یومیہ رپورٹ')
+    date_cell  = settings.get('date_cell', 'G1')
+    id_cols    = [x.strip() for x in settings.get('id_columns', 'B,F').split(',') if x.strip()]
+    name_cols  = [x.strip() for x in settings.get('name_columns', 'C,G').split(',') if x.strip()]
+    col_pairs  = list(zip(id_cols, name_cols))
+
+    wb = load_workbook(path, data_only=True, read_only=True)
+    try:
+        if sheet_name not in wb.sheetnames:
+            raise ValueError(f"Sheet '{sheet_name}' was not found.")
+        ws = wb[sheet_name]
+        raw = ws[date_cell].value
+        if isinstance(raw, (datetime, date)):
+            source_date = raw.date().isoformat() if isinstance(raw, datetime) else raw.isoformat()
+        else:
+            source_date = norm(raw) or date.today().isoformat()
+
+        found  = {}
+        counts = {k: 0 for k in cat_keys}
+        for cat in categories:
+            cond = cat['key']
+            sr, er = cat['start_row'], cat['end_row']
+            if sr <= 0 or er <= 0:
+                continue
+            for r in range(sr, er + 1):
+                for id_col, name_col in col_pairs:
+                    sid  = norm(ws[f'{id_col}{r}'].value)
+                    name = norm(ws[f'{name_col}{r}'].value)
+                    if not sid:
+                        continue
+                    if sid not in found:
+                        found[sid] = {'student_id': sid, 'student_name': name,
+                                      **{k: 0 for k in cat_keys}}
+                    elif name and not found[sid]['student_name']:
+                        found[sid]['student_name'] = name
+                    if not found[sid][cond]:
+                        found[sid][cond] = 1
+                        counts[cond] += 1
+        return source_date, list(found.values()), counts
+    finally:
+        wb.close()
+
+
+def save_records(log_date, recs):
+    """Upsert daily log records using the current active category keys."""
+    cat_keys = get_category_keys()
+    now = datetime.now().isoformat(timespec='seconds')
+    cat_cols = ','.join(f'"{k}"' for k in cat_keys)
+    cat_ph   = ','.join(['?'] * len(cat_keys))
+    cat_upd  = ','.join(f'"{k}"=excluded."{k}"' for k in cat_keys)
+    with conn() as c:
+        for r in recs:
+            vals = [r.get(k, 0) for k in cat_keys]
+            c.execute(f'''INSERT INTO daily_logs(
+                    log_date,student_id,student_name,{cat_cols},created_at)
+                VALUES(?,?,?,{cat_ph},?)
+                ON CONFLICT(log_date,student_id) DO UPDATE SET
+                student_name=CASE WHEN excluded.student_name<>''
+                    THEN excluded.student_name ELSE daily_logs.student_name END,
+                {cat_upd}, created_at=excluded.created_at''',
+                (log_date, r['student_id'], r['student_name'], *vals, now))
+            c.execute('''INSERT INTO students(student_id,student_name,updated_at) VALUES(?,?,?)
+                ON CONFLICT(student_id) DO UPDATE SET
+                student_name=CASE WHEN excluded.student_name<>''
+                    THEN excluded.student_name ELSE students.student_name END,
+                updated_at=excluded.updated_at''',
+                (r['student_id'], r['student_name'], now))
+
+
+def export_student(sid, name, path):
+    cat_keys = get_category_keys()
+    labels   = get_category_labels()
+    with conn() as c:
+        rows = c.execute('SELECT * FROM daily_logs WHERE student_id=? ORDER BY log_date',
+                         (sid,)).fetchall()
+    wb = Workbook(); ws = wb.active; ws.title = 'Student Report'
+    ws.append(['ID', 'Name', 'Date'] + [labels[k] for k in cat_keys])
+    for r in rows:
+        ws.append([r['student_id'], r['student_name'] or name, r['log_date']]
+                  + [r[k] for k in cat_keys])
+    ws.append([])
+    ws.append(['Totals', '', ''] + [sum(r[k] for r in rows) for k in cat_keys])
+    ws.freeze_panes = 'A2'; wb.save(path)
+
+
+def totals():
+    cat_keys = get_category_keys()
+    sums = ','.join(f'COALESCE(SUM("{k}"),0) "{k}"' for k in cat_keys)
+    with conn() as c:
+        students = c.execute('SELECT COUNT(*) n FROM students').fetchone()['n']
+        logs     = c.execute('SELECT COUNT(*) n FROM daily_logs').fetchone()['n']
+        days     = c.execute('SELECT COUNT(DISTINCT log_date) n FROM daily_logs').fetchone()['n']
+        today    = c.execute(f'SELECT {sums} FROM daily_logs WHERE log_date=?',
+                             (date.today().isoformat(),)).fetchone()
+        return students, logs, days, today, cat_keys
+
+
+def recent_days(limit=7):
+    cat_keys = get_category_keys()
+    sums = ','.join(f'COALESCE(SUM("{k}"),0) "{k}"' for k in cat_keys)
+    with conn() as c:
+        rows = c.execute(f'''SELECT log_date, COUNT(*) students, {sums}
+            FROM daily_logs GROUP BY log_date ORDER BY log_date DESC LIMIT ?''',
+            (limit,)).fetchall()
+        return rows, cat_keys
+
+# ═════════════════════════════════════════════════════════════════
+#  GUI
+# ═════════════════════════════════════════════════════════════════
+
+class App(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title('Noor-ul-Hifz — نور الحفظ')
+        self.geometry('1320x800'); self.minsize(1120, 700)
+        self.theme = LIGHT
+        self.current = None
+        self.status_message = 'Offline · Local database'
+        setup_logging()
+        self.setup_style()
+        migration_err = migrate_legacy_db()
+        init_db()
+        self.build_shell()
+        self.show_page('dashboard')
+        if migration_err:
+            self.after(200, lambda: messagebox.showwarning(
+                'Database migration warning',
+                f'Could not migrate the legacy database:\n\n{migration_err}\n\n'
+                f'Your existing data may not have been carried over.\n'
+                f'Check the log file at:\n{LOG_PATH}', parent=self))
+
+    # ── Styles ───────────────────────────────────────────────────
+
+    def setup_style(self):
+        st = ttk.Style(self)
+        try: st.theme_use('clam')
+        except tk.TclError: pass
+        st.configure('TButton', font=('Segoe UI', 10), padding=(13, 8), relief='flat', borderwidth=0)
+        st.configure('Accent.TButton', font=('Segoe UI', 10, 'bold'), padding=(15, 9), relief='flat', borderwidth=0)
+        st.configure('Danger.TButton', font=('Segoe UI', 10), padding=(13, 8), relief='flat', borderwidth=0)
+        st.configure('TEntry', font=('Segoe UI', 10), padding=8, relief='flat')
+        st.configure('Treeview', font=('Segoe UI', 10), rowheight=44, borderwidth=0)
+        st.configure('Treeview.Heading', font=('Segoe UI', 9, 'bold'), padding=10, relief='flat')
+
+    def apply_tree_style(self):
+        st = ttk.Style(self)
+        st.configure('Treeview', background=self.theme['surface'], fieldbackground=self.theme['surface'], foreground=self.theme['text'], rowheight=44, borderwidth=0)
+        st.map('Treeview', background=[('selected', self.theme['accent'])], foreground=[('selected', '#FFFFFF')])
+        st.configure('Treeview.Heading', background=self.theme['table_head'], foreground=self.theme['muted'], font=('Segoe UI', 9, 'bold'))
+        st.configure('TButton', background=self.theme['surface'], foreground=self.theme['text'])
+        st.map('TButton', background=[('active', self.theme['sidebar_hover'])], foreground=[('active', self.theme['text'])])
+        st.configure('Accent.TButton', background=self.theme['accent'], foreground='#FFFFFF')
+        st.map('Accent.TButton', background=[('active', self.theme['accent_dark'])])
+        st.configure('Danger.TButton', background=self.theme['danger'], foreground='#FFFFFF')
+        st.map('Danger.TButton', background=[('active', '#A04040')])
+        st.configure('TEntry', fieldbackground=self.theme['surface'], foreground=self.theme['text'], bordercolor=self.theme['border'])
+
+    # ── Shell ────────────────────────────────────────────────────
+
+    def build_shell(self):
+        self.configure(bg=self.theme['bg'])
+        self.sidebar = tk.Frame(self, bg=self.theme['sidebar'], width=238, highlightthickness=1, highlightbackground=self.theme['border'])
+        self.sidebar.pack(side='left', fill='y'); self.sidebar.pack_propagate(False)
+        self.content = tk.Frame(self, bg=self.theme['bg']); self.content.pack(side='left', fill='both', expand=True)
+
+        brand = tk.Frame(self.sidebar, bg=self.theme['sidebar']); brand.pack(fill='x', padx=20, pady=(24, 30))
+        logo = tk.Frame(brand, bg=self.theme['accent'], width=42, height=42); logo.pack(side='left'); logo.pack_propagate(False)
+        tk.Label(logo, text='ن', bg=self.theme['accent'], fg='white', font=('Segoe UI', 18, 'bold')).pack(expand=True)
+        bt = tk.Frame(brand, bg=self.theme['sidebar']); bt.pack(side='left', padx=11)
+        tk.Label(bt, text='Noor-ul-Hifz', bg=self.theme['sidebar'], fg=self.theme['text'], font=('Segoe UI', 12, 'bold')).pack(anchor='w')
+        tk.Label(bt, text='نور الحفظ', bg=self.theme['sidebar'], fg=self.theme['muted'], font=('Segoe UI', 9)).pack(anchor='w', pady=(1, 0))
+
+        tk.Label(self.sidebar, text='WORKSPACE', bg=self.theme['sidebar'], fg=self.theme['muted'], font=('Segoe UI', 8, 'bold')).pack(anchor='w', padx=22, pady=(0, 8))
+        self.nav_buttons = {}
+        nav = [
+            ('dashboard', 'Dashboard',          '▦'),
+            ('import',    'Import Daily Report', '↥'),
+            ('manual',    'Manual Entry',        '＋'),
+            ('report',    'Collect Report',      '◎'),
+            ('all',       'All Students',        '▤'),
+            ('settings',  'App Settings',        '⚙'),
+        ]
+        for key, title, icon in nav:
+            b = tk.Button(self.sidebar, text=f'  {icon}   {title}',
+                          command=lambda k=key: self.show_page(k), anchor='w',
+                          relief='flat', bd=0, cursor='hand2',
+                          font=('Segoe UI', 10), padx=10, pady=11)
+            b.pack(fill='x', padx=12, pady=2); self.nav_buttons[key] = b
+
+        sep = tk.Frame(self.sidebar, bg=self.theme['border'], height=1); sep.pack(fill='x', padx=22, pady=(20, 14))
+        tk.Label(self.sidebar, text='QUICK INFO', bg=self.theme['sidebar'], fg=self.theme['muted'], font=('Segoe UI', 8, 'bold')).pack(anchor='w', padx=22)
+        tk.Label(self.sidebar, text='Excel + Manual entry', bg=self.theme['sidebar'], fg=self.theme['text'], font=('Segoe UI', 9)).pack(anchor='w', padx=22, pady=(8, 2))
+        tk.Label(self.sidebar, text='Local · private · offline', bg=self.theme['sidebar'], fg=self.theme['muted'], font=('Segoe UI', 8)).pack(anchor='w', padx=22)
+
+        bottom = tk.Frame(self.sidebar, bg=self.theme['sidebar']); bottom.pack(side='bottom', fill='x', padx=12, pady=16)
+        self.theme_btn = tk.Button(bottom, text='☾  Dark mode', command=self.toggle_theme, relief='flat', bd=0, anchor='w', cursor='hand2', font=('Segoe UI', 9), padx=10, pady=9)
+        self.theme_btn.pack(fill='x')
+        tk.Button(bottom, text='💾  Backup database', command=self.do_backup, relief='flat', bd=0, anchor='w', cursor='hand2', font=('Segoe UI', 9), padx=10, pady=7).pack(fill='x')
+        tk.Button(bottom, text='📁  Open data folder', command=self.open_data_folder, relief='flat', bd=0, anchor='w', cursor='hand2', font=('Segoe UI', 9), padx=10, pady=7).pack(fill='x')
+        tk.Label(bottom, text='Offline · Local database', bg=self.theme['sidebar'], fg=self.theme['muted'], font=('Segoe UI', 8)).pack(anchor='w', padx=10, pady=(7, 0))
+
+        self.header = tk.Frame(self.content, bg=self.theme['surface'], height=72, highlightthickness=1, highlightbackground=self.theme['border'])
+        self.header.pack(fill='x'); self.header.pack_propagate(False)
+        hleft = tk.Frame(self.header, bg=self.theme['surface']); hleft.pack(side='left', padx=28, pady=13)
+        self.header_title = tk.Label(hleft, text='', bg=self.theme['surface'], fg=self.theme['text'], font=('Segoe UI', 16, 'bold')); self.header_title.pack(anchor='w')
+        self.header_hint = tk.Label(hleft, text='', bg=self.theme['surface'], fg=self.theme['muted'], font=('Segoe UI', 8)); self.header_hint.pack(anchor='w', pady=(1, 0))
+        tk.Label(self.header, text='ALI QURESHI  •  نور الحفظ', bg=self.theme['surface'], fg=self.theme['muted'], font=('Segoe UI', 8, 'bold')).pack(side='right', padx=28)
+
+        self.page = tk.Frame(self.content, bg=self.theme['bg']); self.page.pack(fill='both', expand=True)
+        self.apply_tree_style()
+
+    # ── Navigation ───────────────────────────────────────────────
+
+    def style_nav(self, active):
+        for key, b in self.nav_buttons.items():
+            b.configure(bg=self.theme['accent_soft'] if key == active else self.theme['sidebar'],
+                        fg=self.theme['accent'] if key == active else self.theme['text'])
+        self.theme_btn.configure(bg=self.theme['sidebar'], fg=self.theme['text'])
+
+    def clear_page(self):
+        for w in self.page.winfo_children():
+            w.destroy()
+
+    def show_page(self, key):
+        self.clear_page(); self.style_nav(key)
+        titles = {
+            'dashboard': ('Student Monitoring', 'Daily overview and local record health.'),
+            'import':    ('Import Daily Report', 'Select, review and save the formatted Excel report.'),
+            'manual':    ('Manual Entry', 'Enter a student record directly without Excel.'),
+            'report':    ('Collect Student Report', 'Find one student and view the complete saved history.'),
+            'all':       ('All Students', 'Cumulative totals for every student stored locally.'),
+            'settings':  ('App Settings', 'Configure Excel import, categories, and data management.'),
+        }
+        self.header_title.config(text=titles[key][0])
+        self.header_hint.config(text=titles[key][1])
+        {'dashboard': self.build_dashboard,
+         'import':    self.build_import,
+         'manual':    self.build_manual,
+         'report':    self.build_report,
+         'all':       self.build_all,
+         'settings':  self.build_settings}[key]()
+
+    # ── Theme & utility ──────────────────────────────────────────
+
+    def toggle_theme(self):
+        self.theme = DARK if self.theme is LIGHT else LIGHT
+        for w in self.winfo_children():
+            w.destroy()
+        self.setup_style(); self.build_shell(); self.show_page('dashboard')
+        self.theme_btn.config(text='☀  Light mode' if self.theme is DARK else '☾  Dark mode')
+
+    def do_backup(self):
+        ts = datetime.now().strftime('%Y%m%d_%H%M%S')
+        dest = filedialog.asksaveasfilename(
+            title='Save database backup', defaultextension='.db',
+            initialfile=f'student_logs_backup_{ts}.db',
+            filetypes=[('SQLite database', '*.db'), ('All files', '*.*')], parent=self)
+        if not dest:
+            return
+        try:
+            saved = backup_database(dest)
+            messagebox.showinfo('Backup complete', f'Database backed up to:\n{saved}', parent=self)
+        except Exception as exc:
+            log_error('do_backup', exc)
+            messagebox.showerror('Backup failed', f'{type(exc).__name__}: {exc}', parent=self)
+
+    def open_data_folder(self):
+        folder = DB_PATH.parent
+        folder.mkdir(parents=True, exist_ok=True)
+        try:
+            os.startfile(str(folder))
+        except Exception as exc:
+            log_error('open_data_folder', exc)
+            messagebox.showinfo('Data folder', str(folder), parent=self)
+
+    def card(self, parent, **kw):
+        return tk.Frame(parent, bg=self.theme['surface'], highlightbackground=self.theme['border'], highlightthickness=1, **kw)
+
+    def section_title(self, parent, title, subtitle=None):
+        box = tk.Frame(parent, bg=self.theme['bg']); box.pack(fill='x', pady=(0, 15))
+        tk.Label(box, text=title, bg=self.theme['bg'], fg=self.theme['text'], font=('Segoe UI', 22, 'bold')).pack(anchor='w')
+        if subtitle:
+            tk.Label(box, text=subtitle, bg=self.theme['bg'], fg=self.theme['muted'], font=('Segoe UI', 10)).pack(anchor='w', pady=(3, 0))
+        return box
+
+    def stat_card(self, parent, label, value, hint='', accent=None):
+        c = self.card(parent); c.pack(side='left', fill='both', expand=True, padx=(0, 10))
+        if accent:
+            tk.Frame(c, bg=accent, width=3).pack(side='left', fill='y')
+        inner = tk.Frame(c, bg=self.theme['surface']); inner.pack(fill='both', expand=True, padx=16, pady=14)
+        tk.Label(inner, text=value, bg=self.theme['surface'], fg=self.theme['text'], font=('Segoe UI', 20, 'bold')).pack(anchor='w')
+        tk.Label(inner, text=label, bg=self.theme['surface'], fg=self.theme['muted'], font=('Segoe UI', 9, 'bold')).pack(anchor='w', pady=(2, 0))
+        if hint:
+            tk.Label(inner, text=hint, bg=self.theme['surface'], fg=self.theme['muted'], font=('Segoe UI', 8)).pack(anchor='w', pady=(5, 0))
+        return c
+
+    # ── Dashboard ────────────────────────────────────────────────
+
+    def build_dashboard(self):
+        cat_labels = get_category_labels()
+        wrap = tk.Frame(self.page, bg=self.theme['bg']); wrap.pack(fill='both', expand=True, padx=30, pady=28)
+        self.section_title(wrap, 'Daily overview', f'Today · {date.today().strftime("%d %b %Y")}')
+        students, logs, days, today, cat_keys = totals()
+
+        stats = tk.Frame(wrap, bg=self.theme['bg']); stats.pack(fill='x', pady=(0, 18))
+        self.stat_card(stats, 'Registered students', str(students), 'Students stored locally', self.theme['accent'])
+        colors = [self.theme['danger'], self.theme['warning'], self.theme['success']]
+        for i, k in enumerate(cat_keys[:2]):
+            self.stat_card(stats, f'{cat_labels[k]} today', str(today[k]),
+                           f'{cat_labels[k]} records today', colors[i % len(colors)])
+        self.stat_card(stats, 'Recorded days', str(days), 'Distinct dates saved', self.theme['success'])
+
+        lower = tk.Frame(wrap, bg=self.theme['bg']); lower.pack(fill='both', expand=True)
+        recent = self.card(lower); recent.pack(side='left', fill='both', expand=True, padx=(0, 9))
+        top = tk.Frame(recent, bg=self.theme['surface']); top.pack(fill='x', padx=20, pady=(18, 10))
+        tk.Label(top, text='Recent daily records', bg=self.theme['surface'], fg=self.theme['text'], font=('Segoe UI', 12, 'bold')).pack(side='left')
+        tk.Button(top, text='View all →', command=lambda: self.show_page('all'), bg=self.theme['surface'], fg=self.theme['accent'], relief='flat', bd=0, cursor='hand2', font=('Segoe UI', 9, 'bold')).pack(side='right')
+
+        cols = ('date', 'students') + tuple(cat_keys)
+        tree = ttk.Treeview(recent, columns=cols, show='headings', height=8)
+        heads = ['Date', 'Students'] + [cat_labels[k] for k in cat_keys]
+        bw = max(65, 460 // max(len(cat_keys), 1))
+        widths = [110, 80] + [bw] * len(cat_keys)
+        for c, h, w in zip(cols, heads, widths):
+            tree.heading(c, text=h); tree.column(c, width=w, anchor='center')
+        rows, _ = recent_days()
+        for r in rows:
+            tree.insert('', 'end', values=(r['log_date'], r['students'])
+                        + tuple(r[k] for k in cat_keys))
+        tree.pack(fill='both', expand=True, padx=12, pady=(0, 12))
+
+        quick = self.card(lower); quick.pack(side='right', fill='both', expand=False, ipadx=12, padx=(9, 0))
+        tk.Label(quick, text='Focused workflow', bg=self.theme['surface'], fg=self.theme['text'], font=('Segoe UI', 12, 'bold')).pack(anchor='w', padx=22, pady=(20, 4))
+        tk.Label(quick, text='Everything stays local.', bg=self.theme['surface'], fg=self.theme['muted'], font=('Segoe UI', 9)).pack(anchor='w', padx=22, pady=(0, 15))
+        for title, desc, cmd in [
+            ('Import report', 'Select a daily Excel sheet', lambda: self.show_page('import')),
+            ('Collect a report', 'Look up one student', lambda: self.show_page('report')),
+            ('All students', 'Review cumulative totals', lambda: self.show_page('all')),
+        ]:
+            b = tk.Button(quick, text=title, command=cmd, bg=self.theme['surface2'], fg=self.theme['text'], activebackground=self.theme['sidebar_hover'], activeforeground=self.theme['text'], relief='flat', bd=0, cursor='hand2', anchor='w', padx=14, pady=10, font=('Segoe UI', 9, 'bold'))
+            b.pack(fill='x', padx=20, pady=4)
+            tk.Label(quick, text=desc, bg=self.theme['surface'], fg=self.theme['muted'], font=('Segoe UI', 8)).pack(anchor='w', padx=34, pady=(0, 5))
+        n = len(cat_keys)
+        tk.Label(quick, text=f'{n} categories · Excel → SQLite → Reports', bg=self.theme['surface'], fg=self.theme['muted'], font=('Segoe UI', 8)).pack(anchor='w', padx=22, pady=(16, 20))
+
+    # ── Import ───────────────────────────────────────────────────
+
+    def build_import(self):
+        settings   = get_import_settings()
+        cat_labels = get_category_labels()
+        wrap = tk.Frame(self.page, bg=self.theme['bg']); wrap.pack(fill='both', expand=True, padx=30, pady=28)
+        self.section_title(wrap, "Import today's report", 'Choose the formatted Excel file. Review detected records before anything is saved.')
+
+        hero = self.card(wrap); hero.pack(fill='x')
+        left = tk.Frame(hero, bg=self.theme['surface']); left.pack(side='left', fill='both', expand=True, padx=24, pady=24)
+        tk.Label(left, text='Daily Excel report', bg=self.theme['surface'], fg=self.theme['text'], font=('Segoe UI', 13, 'bold')).pack(anchor='w')
+        id_c = settings.get('id_columns', 'B,F')
+        name_c = settings.get('name_columns', 'C,G')
+        tk.Label(left, text=f'The importer uses ID columns {id_c} and name columns {name_c}\nfor all active categories. Customise in App Settings.', bg=self.theme['surface'], fg=self.theme['muted'], justify='left', font=('Segoe UI', 9)).pack(anchor='w', pady=(5, 16))
+        ttk.Button(left, text='Select Excel File', style='Accent.TButton', command=self.do_import).pack(anchor='w')
+        self.status = tk.Label(left, text='No file selected yet.', bg=self.theme['surface'], fg=self.theme['muted'], font=('Segoe UI', 9)); self.status.pack(anchor='w', pady=(13, 0))
+
+        side = tk.Frame(hero, bg=self.theme['accent_soft'], width=285); side.pack(side='right', fill='y', padx=1, pady=1); side.pack_propagate(False)
+        tk.Label(side, text='IMPORT FLOW', bg=self.theme['accent_soft'], fg=self.theme['accent'], font=('Segoe UI', 8, 'bold')).pack(anchor='w', padx=20, pady=(22, 7))
+        for i, t in enumerate(['Select Excel file', 'Review detected records', 'Set the report date', 'Import & Save']):
+            tk.Label(side, text=f'{i+1}   {t}', bg=self.theme['accent_soft'], fg=self.theme['text'], font=('Segoe UI', 9)).pack(anchor='w', padx=20, pady=5)
+        tk.Label(side, text='Future dates are blocked.', bg=self.theme['accent_soft'], fg=self.theme['muted'], font=('Segoe UI', 8)).pack(anchor='w', padx=20, pady=(12, 0))
+
+        stats = tk.Frame(wrap, bg=self.theme['bg']); stats.pack(fill='x', pady=18)
+        self.stat_card(stats, 'Categories', str(len(cat_labels)), ' · '.join(cat_labels.values()), self.theme['accent'])
+        self.stat_card(stats, 'Storage', 'SQLite', 'Local database', self.theme['success'])
+        self.stat_card(stats, 'Mode', 'Offline', 'No server required', self.theme['warning'])
+
+        info = self.card(wrap); info.pack(fill='x')
+        sheet = settings.get('sheet_name', 'یومیہ رپورٹ')
+        dcell = settings.get('date_cell', 'G1')
+        tk.Label(info, text='Current template', bg=self.theme['surface'], fg=self.theme['text'], font=('Segoe UI', 10, 'bold')).pack(anchor='w', padx=18, pady=(14, 3))
+        tk.Label(info, text=f'Sheet: {sheet}  ·  IDs: {id_c}  ·  Names: {name_c}  ·  Date: {dcell}', bg=self.theme['surface'], fg=self.theme['muted'], font=('Segoe UI', 9)).pack(anchor='w', padx=18, pady=(0, 14))
+
+    def do_import(self):
+        p = filedialog.askopenfilename(title='Select Daily Report', filetypes=[('Excel files', '*.xlsx *.xlsm'), ('All files', '*.*')])
+        if not p:
+            return
+        try:
+            source, recs, counts = read_report(p)
+        except Exception as e:
+            messagebox.showerror('Could not read report', str(e), parent=self); return
+        if not recs:
+            messagebox.showwarning('No records found', 'No student IDs were found in the configured ranges.', parent=self); return
+        self.status.config(text=f'{Path(p).name} • {len(recs)} students detected', fg=self.theme['accent'])
+
+        cat_labels = get_category_labels()
+        cat_keys   = list(cat_labels.keys())
+
+        w = tk.Toplevel(self); w.title('Noor-ul-Hifz — Review Import'); w.geometry('760x640'); w.minsize(700, 600)
+        w.configure(bg=self.theme['bg']); w.transient(self); w.grab_set()
+        tk.Frame(w, bg=self.theme['accent'], height=4).pack(fill='x')
+        body = tk.Frame(w, bg=self.theme['bg']); body.pack(fill='both', expand=True, padx=28, pady=22)
+        tk.Label(body, text='Review Daily Import', bg=self.theme['bg'], fg=self.theme['text'], font=('Segoe UI', 20, 'bold')).pack(anchor='w')
+        tk.Label(body, text=Path(p).name, bg=self.theme['bg'], fg=self.theme['muted'], font=('Segoe UI', 9)).pack(anchor='w', pady=(3, 16))
+
+        date_card = self.card(body); date_card.pack(fill='x', pady=(0, 14))
+        row = tk.Frame(date_card, bg=self.theme['surface']); row.pack(fill='x', padx=18, pady=16)
+        labels_fr = tk.Frame(row, bg=self.theme['surface']); labels_fr.pack(side='left', fill='x', expand=True)
+        tk.Label(labels_fr, text='Report date', bg=self.theme['surface'], fg=self.theme['text'], font=('Segoe UI', 10, 'bold')).pack(anchor='w')
+        tk.Label(labels_fr, text=f'Excel date: {source}  ·  Defaults to today  ·  Future dates are blocked.', bg=self.theme['surface'], fg=self.theme['muted'], font=('Segoe UI', 9)).pack(anchor='w', pady=(3, 0))
+        dv = tk.StringVar(value=date.today().isoformat())
+        ttk.Entry(row, textvariable=dv, width=18).pack(side='right', ipady=2)
+
+        tk.Label(body, text='Detected records', bg=self.theme['bg'], fg=self.theme['text'], font=('Segoe UI', 11, 'bold')).pack(anchor='w', pady=(4, 7))
+        grid = tk.Frame(body, bg=self.theme['bg']); grid.pack(fill='x')
+        stat_items = [('Students', len(recs))] + [(cat_labels[k], counts.get(k, 0)) for k in cat_keys]
+        ncols = min(len(stat_items), 4)
+        for i, (lab, val) in enumerate(stat_items):
+            q = self.card(grid); q.grid(row=i // ncols, column=i % ncols, sticky='ew', padx=3, pady=3)
+            grid.grid_columnconfigure(i % ncols, weight=1)
+            tk.Label(q, text=str(val), bg=self.theme['surface'], fg=self.theme['text'], font=('Segoe UI', 15, 'bold')).pack(pady=(10, 0))
+            tk.Label(q, text=lab, bg=self.theme['surface'], fg=self.theme['muted'], font=('Segoe UI', 9)).pack(pady=(0, 10))
+        err = tk.Label(body, text='', bg=self.theme['bg'], fg=self.theme['danger'], font=('Segoe UI', 9)); err.pack(anchor='w', pady=(8, 0))
+
+        buttons = tk.Frame(body, bg=self.theme['bg']); buttons.pack(side='bottom', fill='x', pady=(18, 0))
+        ttk.Button(buttons, text='Cancel', command=w.destroy).pack(side='right')
+
+        def save():
+            try:
+                chosen = datetime.strptime(dv.get().strip(), '%Y-%m-%d').date()
+            except ValueError:
+                err.config(text='Enter the date in YYYY-MM-DD format.'); return
+            if chosen > date.today():
+                err.config(text='Future dates are not allowed.'); return
+            existing = get_records_for_date(chosen.isoformat())
+            if existing:
+                if not messagebox.askyesno('Overwrite existing records?',
+                        f'{existing} record(s) already saved for {chosen.isoformat()}.\n'
+                        f'Importing will overwrite their condition flags.\n\nProceed?',
+                        icon='warning', parent=w):
+                    return
+            try:
+                backup_database()
+            except Exception as bk:
+                log_error('pre-import auto-backup', bk)
+            try:
+                save_records(chosen.isoformat(), recs)
+                self.status.config(text=f'Saved {len(recs)} students • {chosen.isoformat()}', fg=self.theme['success'])
+                w.destroy()
+                messagebox.showinfo('Import Complete', f'Saved {len(recs)} student records for {chosen.isoformat()}.', parent=self)
+            except Exception as e:
+                log_error('save_records', e)
+                err.config(text='Could not save the report. See the error dialog for details.')
+                messagebox.showerror('Save failed', f'{type(e).__name__}: {e}', parent=w)
+        ttk.Button(buttons, text='Import & Save', style='Accent.TButton', command=save).pack(side='right', padx=8)
+
+    # ── Manual Entry ─────────────────────────────────────────────
+
+    def build_manual(self):
+        cat_labels = get_category_labels()
+        cat_keys   = list(cat_labels.keys())
+        wrap = tk.Frame(self.page, bg=self.theme['bg']); wrap.pack(fill='both', expand=True, padx=30, pady=28)
+        self.section_title(wrap, 'Manual daily entry', 'Record a student directly. Excel is optional — the same local database is used.')
+
+        top = self.card(wrap); top.pack(fill='x', pady=(0, 14))
+        inner = tk.Frame(top, bg=self.theme['surface']); inner.pack(fill='x', padx=20, pady=18)
+        tk.Label(inner, text='Record date', bg=self.theme['surface'], fg=self.theme['muted'], font=('Segoe UI', 9, 'bold')).grid(row=0, column=0, sticky='w')
+        dv = tk.StringVar(value=date.today().isoformat())
+        ttk.Entry(inner, textvariable=dv, width=16).grid(row=1, column=0, sticky='w', pady=(5, 0))
+        tk.Label(inner, text='Student ID', bg=self.theme['surface'], fg=self.theme['muted'], font=('Segoe UI', 9, 'bold')).grid(row=0, column=1, sticky='w', padx=(22, 0))
+        sidv = tk.StringVar(); sid_entry = ttk.Entry(inner, textvariable=sidv, width=22)
+        sid_entry.grid(row=1, column=1, sticky='w', padx=(22, 0), pady=(5, 0))
+        tk.Label(inner, text='Student name', bg=self.theme['surface'], fg=self.theme['muted'], font=('Segoe UI', 9, 'bold')).grid(row=0, column=2, sticky='w', padx=(22, 0))
+        namev = tk.StringVar(); ttk.Entry(inner, textvariable=namev, width=32).grid(row=1, column=2, sticky='w', padx=(22, 0), pady=(5, 0))
+        ttk.Button(inner, text='Load', command=lambda: load_student()).grid(row=1, column=3, padx=(12, 0), pady=(5, 0))
+
+        body = self.card(wrap); body.pack(fill='x')
+        tk.Label(body, text='Daily status', bg=self.theme['surface'], fg=self.theme['text'], font=('Segoe UI', 12, 'bold')).pack(anchor='w', padx=20, pady=(18, 3))
+        tk.Label(body, text='Tick every condition that applies. A student can have multiple conditions on the same day.', bg=self.theme['surface'], fg=self.theme['muted'], font=('Segoe UI', 9)).pack(anchor='w', padx=20, pady=(0, 14))
+        cat_vars = {k: tk.IntVar(value=0) for k in cat_keys}
+        checks = tk.Frame(body, bg=self.theme['surface']); checks.pack(fill='x', padx=18, pady=(0, 18))
+        per_row = min(len(cat_keys), 5) or 1
+        for i, (k, label) in enumerate(cat_labels.items()):
+            box = tk.Frame(checks, bg=self.theme['surface2'], highlightbackground=self.theme['border'], highlightthickness=1)
+            box.grid(row=i // per_row, column=i % per_row, sticky='ew', padx=4, pady=4)
+            checks.grid_columnconfigure(i % per_row, weight=1)
+            tk.Checkbutton(box, text=label, variable=cat_vars[k], bg=self.theme['surface2'], fg=self.theme['text'], activebackground=self.theme['surface2'], activeforeground=self.theme['text'], selectcolor=self.theme['surface2'], font=('Segoe UI', 9), anchor='w', padx=10, pady=10).pack(fill='x')
+
+        msg = tk.Label(wrap, text='', bg=self.theme['bg'], fg=self.theme['danger'], font=('Segoe UI', 9)); msg.pack(anchor='w', pady=(10, 0))
+        buttons = tk.Frame(wrap, bg=self.theme['bg']); buttons.pack(fill='x', pady=(14, 0))
+
+        def clear_form():
+            sidv.set(''); namev.set(''); dv.set(date.today().isoformat())
+            for v in cat_vars.values():
+                v.set(0)
+            msg.config(text=''); sid_entry.focus_set()
+
+        def load_student():
+            sid = norm(sidv.get())
+            if not sid:
+                return
+            with conn() as c:
+                row = c.execute('SELECT student_name FROM students WHERE student_id=?', (sid,)).fetchone()
+            if row and row['student_name']:
+                namev.set(row['student_name']); msg.config(text='Existing student loaded.', fg=self.theme['success'])
+            else:
+                msg.config(text='New student — enter the name.', fg=self.theme['muted'])
+
+        def save_manual():
+            sid = norm(sidv.get()); name = norm(namev.get())
+            if not sid:
+                msg.config(text='Student ID is required.', fg=self.theme['danger']); sid_entry.focus_set(); return
+            if not name:
+                msg.config(text='Student name is required.', fg=self.theme['danger']); return
+            try:
+                chosen = datetime.strptime(dv.get().strip(), '%Y-%m-%d').date()
+            except ValueError:
+                msg.config(text='Enter the date as YYYY-MM-DD.', fg=self.theme['danger']); return
+            if chosen > date.today():
+                msg.config(text='Future dates are not allowed.', fg=self.theme['danger']); return
+            rec = {'student_id': sid, 'student_name': name,
+                   **{k: int(v.get()) for k, v in cat_vars.items()}}
+            try:
+                save_records(chosen.isoformat(), [rec])
+                clear_form()
+                msg.config(text=f'Saved successfully. {sid} is now stored locally.', fg=self.theme['success'])
+            except Exception as e:
+                messagebox.showerror('Save failed', f'{type(e).__name__}: {e}', parent=self)
+
+        ttk.Button(buttons, text='Clear', command=clear_form).pack(side='right')
+        ttk.Button(buttons, text='Save Manual Entry', style='Accent.TButton', command=save_manual).pack(side='right', padx=8)
+        sid_entry.bind('<Return>', lambda e: load_student())
+
+    # ── Collect Student Report ───────────────────────────────────
+
+    def build_report(self):
+        cat_labels = get_category_labels()
+        cat_keys   = list(cat_labels.keys())
+
+        wrap = tk.Frame(self.page, bg=self.theme['bg']); wrap.pack(fill='both', expand=True, padx=30, pady=28)
+        self.section_title(wrap, 'Collect Student Report', 'Enter a student ID to view every imported day and cumulative totals.')
+
+        bar = self.card(wrap); bar.pack(fill='x', pady=(0, 14))
+        inner = tk.Frame(bar, bg=self.theme['surface']); inner.pack(fill='x', padx=16, pady=13)
+        tk.Label(inner, text='Student ID', bg=self.theme['surface'], fg=self.theme['muted'], font=('Segoe UI', 9, 'bold')).pack(side='left')
+        self.e = ttk.Entry(inner, width=24); self.e.pack(side='left', padx=10)
+        ttk.Button(inner, text='Find', style='Accent.TButton', command=self.find).pack(side='left')
+        ttk.Button(inner, text='Export Excel', command=self.export).pack(side='left', padx=8)
+
+        # Delete buttons
+        ttk.Button(inner, text='Delete Record', style='Danger.TButton', command=self.delete_selected_record).pack(side='right')
+        ttk.Button(inner, text='Delete All Records', style='Danger.TButton', command=self.delete_all_records).pack(side='right', padx=(0, 8))
+        ttk.Button(inner, text='Delete Student', style='Danger.TButton', command=self.delete_current_student).pack(side='right', padx=(0, 8))
+
+        self.sum = self.card(wrap); self.sum.pack(fill='x', pady=(0, 14))
+        tk.Label(self.sum, text='Enter an ID and press Find.', bg=self.theme['surface'], fg=self.theme['muted'], anchor='w', justify='left', padx=18, pady=15).pack(fill='x')
+
+        table = self.card(wrap); table.pack(fill='both', expand=True)
+        cols = ('date', 'name') + tuple(cat_keys)
+        self.tree = ttk.Treeview(table, columns=cols, show='headings')
+        heads = ['Date', 'Name'] + [cat_labels[k] for k in cat_keys]
+        bw = max(70, 500 // max(len(cat_keys), 1))
+        for x, h in zip(cols, heads):
+            self.tree.heading(x, text=h)
+            self.tree.column(x, width=120 if x == 'name' else (110 if x == 'date' else bw), anchor='center')
+        ys = ttk.Scrollbar(table, orient='vertical', command=self.tree.yview)
+        self.tree.configure(yscrollcommand=ys.set)
+        self.tree.pack(side='left', fill='both', expand=True, padx=1, pady=1); ys.pack(side='right', fill='y')
+        self.e.bind('<Return>', lambda e: self.find())
+
+    def find(self):
+        cat_keys = get_category_keys()
+        cat_labels = get_category_labels()
+        sid = norm(self.e.get())
+        if not sid:
+            return
+        with conn() as c:
+            st = c.execute('SELECT * FROM students WHERE student_id=?', (sid,)).fetchone()
+            rows = c.execute('SELECT * FROM daily_logs WHERE student_id=? ORDER BY log_date', (sid,)).fetchall()
+        if not st:
+            messagebox.showinfo('Not Found', 'No student with this ID is in the local log.', parent=self); return
+        self.current = (sid, st['student_name'])
+        for x in self.tree.get_children():
+            self.tree.delete(x)
+        t = {k: 0 for k in cat_keys}
+        for r in rows:
+            for k in t:
+                t[k] += r[k]
+            self.tree.insert('', 'end', values=(r['log_date'], r['student_name'])
+                             + tuple(r[k] for k in cat_keys))
+        for w in self.sum.winfo_children():
+            w.destroy()
+        tk.Label(self.sum, text=f'ID  {sid}', bg=self.theme['surface'], fg=self.theme['accent'], font=('Segoe UI', 9, 'bold')).pack(anchor='w', padx=18, pady=(14, 0))
+        tk.Label(self.sum, text=f'Name  {st["student_name"] or "—"}', bg=self.theme['surface'], fg=self.theme['text'], font=('Segoe UI', 12, 'bold')).pack(anchor='w', padx=18, pady=(2, 8))
+        parts = '    •    '.join(f'{cat_labels[k]}  {t[k]}' for k in cat_keys)
+        tk.Label(self.sum, text=parts, bg=self.theme['surface'], fg=self.theme['muted'], font=('Segoe UI', 9)).pack(anchor='w', padx=18, pady=(0, 14))
+
+    def export(self):
+        if not self.current:
+            messagebox.showinfo('Report', 'Find a student first.', parent=self); return
+        sid, name = self.current
+        p = filedialog.asksaveasfilename(defaultextension='.xlsx', initialfile=f'student_{sid}_report.xlsx', filetypes=[('Excel files', '*.xlsx')])
+        if p:
+            export_student(sid, name, p)
+            messagebox.showinfo('Exported', 'Report saved:\n' + p, parent=self)
+
+    def delete_selected_record(self):
+        """Delete the single selected row from the treeview (one date)."""
+        if not self.current:
+            messagebox.showinfo('Report', 'Find a student first.', parent=self); return
+        sel = self.tree.selection()
+        if not sel:
+            messagebox.showinfo('Select', 'Select a record row to delete.', parent=self); return
+        vals = self.tree.item(sel[0], 'values')
+        log_date = vals[0]
+        sid = self.current[0]
+        if messagebox.askyesno('Delete record?',
+                f'Delete the record for {sid} on {log_date}?\n\nThis cannot be undone.',
+                icon='warning', parent=self):
+            try:
+                backup_database()
+            except Exception as e:
+                log_error('pre-delete backup', e)
+            delete_single_log(sid, log_date)
+            self.find()
+
+    def delete_all_records(self):
+        """Delete all daily log records for the current student."""
+        if not self.current:
+            messagebox.showinfo('Report', 'Find a student first.', parent=self); return
+        sid, name = self.current
+        if messagebox.askyesno('Delete all records?',
+                f'Delete ALL daily records for {name} ({sid})?\n\n'
+                f'The student will remain in the directory but with zero records.\n'
+                f'This cannot be undone.',
+                icon='warning', parent=self):
+            try:
+                backup_database()
+            except Exception as e:
+                log_error('pre-delete backup', e)
+            delete_student_logs(sid)
+            self.find()
+
+    def delete_current_student(self):
+        """Delete the current student entirely (directory + all records)."""
+        if not self.current:
+            messagebox.showinfo('Report', 'Find a student first.', parent=self); return
+        sid, name = self.current
+        if messagebox.askyesno('Delete student entirely?',
+                f'Permanently delete {name} ({sid}) and ALL their records?\n\n'
+                f'This removes the student from the directory and all daily logs.\n'
+                f'This cannot be undone.',
+                icon='warning', parent=self):
+            try:
+                backup_database()
+            except Exception as e:
+                log_error('pre-delete backup', e)
+            delete_student_full(sid)
+            self.current = None
+            for x in self.tree.get_children():
+                self.tree.delete(x)
+            for w in self.sum.winfo_children():
+                w.destroy()
+            tk.Label(self.sum, text=f'Student {sid} has been deleted.', bg=self.theme['surface'], fg=self.theme['danger'], anchor='w', padx=18, pady=15).pack(fill='x')
+
+    # ── All Students ─────────────────────────────────────────────
+
+    def build_all(self):
+        cat_keys   = get_category_keys()
+        cat_labels = get_category_labels()
+
+        wrap = tk.Frame(self.page, bg=self.theme['bg']); wrap.pack(fill='both', expand=True, padx=30, pady=28)
+        head = tk.Frame(wrap, bg=self.theme['bg']); head.pack(fill='x')
+        left = tk.Frame(head, bg=self.theme['bg']); left.pack(side='left')
+        tk.Label(left, text='All Students', bg=self.theme['bg'], fg=self.theme['text'], font=('Segoe UI', 22, 'bold')).pack(anchor='w')
+        tk.Label(left, text='Cumulative totals from all imported daily reports.', bg=self.theme['bg'], fg=self.theme['muted'], font=('Segoe UI', 10)).pack(anchor='w', pady=(3, 0))
+        right = tk.Frame(head, bg=self.theme['bg']); right.pack(side='right', anchor='s')
+        ttk.Button(right, text='Refresh', command=self.refresh_all).pack(side='left')
+        ttk.Button(right, text='Export All', style='Accent.TButton', command=self.export_all).pack(side='left', padx=8)
+        ttk.Button(right, text='Delete Selected Student', style='Danger.TButton', command=self.delete_selected_student).pack(side='left', padx=(8, 0))
+
+        stats = self.card(wrap); stats.pack(fill='x', pady=18)
+        self.all_count = tk.Label(stats, text='0', bg=self.theme['surface'], fg=self.theme['text'], font=('Segoe UI', 18, 'bold'))
+        self.all_count.pack(anchor='w', padx=18, pady=(12, 0))
+        tk.Label(stats, text='Students stored locally', bg=self.theme['surface'], fg=self.theme['muted'], font=('Segoe UI', 9)).pack(anchor='w', padx=18, pady=(0, 12))
+
+        table = self.card(wrap); table.pack(fill='both', expand=True)
+        cols = ('id', 'name') + tuple(cat_keys)
+        self.all_tree = ttk.Treeview(table, columns=cols, show='headings')
+        head_map = {'id': 'ID', 'name': 'Name'}
+        for k in cat_keys:
+            head_map[k] = cat_labels[k]
+        bw = max(90, 700 // max(len(cat_keys), 1))
+        widths = {'id': 110, 'name': 280}
+        for k in cat_keys:
+            widths[k] = bw
+        for c in cols:
+            self.all_tree.heading(c, text=head_map[c])
+            self.all_tree.column(c, width=widths.get(c, bw), anchor='center')
+        ys = ttk.Scrollbar(table, orient='vertical', command=self.all_tree.yview)
+        self.all_tree.configure(yscrollcommand=ys.set)
+        self.all_tree.pack(side='left', fill='both', expand=True, padx=1, pady=1)
+        ys.pack(side='right', fill='y')
+        self.refresh_all()
+
+    def all_rows(self):
+        cat_keys = get_category_keys()
+        sums = ','.join(f'COALESCE(SUM(d."{k}"),0) "{k}"' for k in cat_keys)
+        with conn() as c:
+            return c.execute(f'''SELECT s.student_id, s.student_name, {sums}
+                FROM students s LEFT JOIN daily_logs d ON d.student_id=s.student_id
+                GROUP BY s.student_id, s.student_name ORDER BY s.student_id''').fetchall()
+
+    def refresh_all(self):
+        if not hasattr(self, 'all_tree'):
+            return
+        cat_keys = get_category_keys()
+        for x in self.all_tree.get_children():
+            self.all_tree.delete(x)
+        rows = self.all_rows()
+        for r in rows:
+            self.all_tree.insert('', 'end',
+                values=(r['student_id'], r['student_name']) + tuple(r[k] for k in cat_keys))
+        if hasattr(self, 'all_count'):
+            self.all_count.config(text=str(len(rows)))
+
+    def export_all(self):
+        cat_keys   = get_category_keys()
+        cat_labels = get_category_labels()
+        rows = self.all_rows()
+        if not rows:
+            messagebox.showinfo('No Students', 'There are no students in the local database yet.', parent=self); return
+        path = filedialog.asksaveasfilename(defaultextension='.xlsx', initialfile='all_students_totals.xlsx', filetypes=[('Excel files', '*.xlsx')])
+        if not path:
+            return
+        wb = Workbook(); ws = wb.active; ws.title = 'All Students'
+        ws.append(['ID', 'Name'] + [cat_labels[k] for k in cat_keys])
+        for r in rows:
+            ws.append([r['student_id'], r['student_name']] + [r[k] for k in cat_keys])
+        ws.append([])
+        ws.append(['TOTAL STUDENTS', len(rows)] + [sum(r[k] for r in rows) for k in cat_keys])
+        ws.freeze_panes = 'A2'; wb.save(path)
+        messagebox.showinfo('Exported', f'All students report saved:\n{path}', parent=self)
+
+    def delete_selected_student(self):
+        """Delete the student selected in the All Students treeview."""
+        if not hasattr(self, 'all_tree'):
+            return
+        sel = self.all_tree.selection()
+        if not sel:
+            messagebox.showinfo('Select', 'Select a student row to delete.', parent=self); return
+        vals = self.all_tree.item(sel[0], 'values')
+        sid  = vals[0]
+        name = vals[1]
+        if messagebox.askyesno('Delete student?',
+                f'Permanently delete {name} ({sid}) and ALL their records?\n\n'
+                f'This cannot be undone.',
+                icon='warning', parent=self):
+            try:
+                backup_database()
+            except Exception as e:
+                log_error('pre-delete backup', e)
+            delete_student_full(sid)
+            self.refresh_all()
+            messagebox.showinfo('Deleted', f'Student {name} ({sid}) has been deleted.', parent=self)
+
+    # ── App Settings ─────────────────────────────────────────────
+
+    def build_settings(self):
+        settings = get_import_settings()
+        all_cats = get_categories(active_only=False)
+
+        wrap = tk.Frame(self.page, bg=self.theme['bg']); wrap.pack(fill='both', expand=True, padx=30, pady=28)
+        self.section_title(wrap, 'App Settings', 'Configure Excel import columns, categories, and row ranges.')
+
+        # ── Top row: Import Settings (left) + Add Category (right) ─
+        top_row = tk.Frame(wrap, bg=self.theme['bg']); top_row.pack(fill='x', pady=(0, 14))
+
+        # LEFT: Excel Import Settings
+        imp_card = self.card(top_row); imp_card.pack(side='left', fill='both', expand=True, padx=(0, 7))
+        tk.Label(imp_card, text='Excel Import Settings', bg=self.theme['surface'], fg=self.theme['text'], font=('Segoe UI', 12, 'bold')).pack(anchor='w', padx=18, pady=(16, 3))
+        tk.Label(imp_card, text='Which worksheet, cells, and columns to read from.', bg=self.theme['surface'], fg=self.theme['muted'], font=('Segoe UI', 9)).pack(anchor='w', padx=18, pady=(0, 12))
+        form = tk.Frame(imp_card, bg=self.theme['surface']); form.pack(fill='x', padx=18, pady=(0, 16))
+
+        sheet_var = tk.StringVar(value=settings.get('sheet_name', ''))
+        date_var  = tk.StringVar(value=settings.get('date_cell', ''))
+        id_var    = tk.StringVar(value=settings.get('id_columns', ''))
+        name_var  = tk.StringVar(value=settings.get('name_columns', ''))
+
+        for r, (lbl, var) in enumerate([
+            ('Sheet name', sheet_var), ('Date cell', date_var),
+            ('ID columns (comma-separated)', id_var),
+            ('Name columns (comma-separated)', name_var),
+        ]):
+            tk.Label(form, text=lbl, bg=self.theme['surface'], fg=self.theme['muted'], font=('Segoe UI', 9)).grid(row=r, column=0, sticky='w', pady=4)
+            ttk.Entry(form, textvariable=var, width=28).grid(row=r, column=1, sticky='w', padx=(12, 0), pady=4)
+
+        imp_msg = tk.Label(imp_card, text='', bg=self.theme['surface'], fg=self.theme['success'], font=('Segoe UI', 9))
+        imp_msg.pack(anchor='w', padx=18)
+
+        def save_settings():
+            save_import_setting('sheet_name', sheet_var.get().strip())
+            save_import_setting('date_cell', date_var.get().strip())
+            save_import_setting('id_columns', id_var.get().strip())
+            save_import_setting('name_columns', name_var.get().strip())
+            imp_msg.config(text='Settings saved.', fg=self.theme['success'])
+
+        ttk.Button(imp_card, text='Save Import Settings', style='Accent.TButton', command=save_settings).pack(anchor='w', padx=18, pady=(4, 16))
+
+        # RIGHT: Add New Category
+        add_card = self.card(top_row); add_card.pack(side='right', fill='both', expand=True, padx=(7, 0))
+        tk.Label(add_card, text='Add New Category', bg=self.theme['surface'], fg=self.theme['text'], font=('Segoe UI', 12, 'bold')).pack(anchor='w', padx=18, pady=(16, 3))
+        tk.Label(add_card, text='Creates a new condition column in the database.', bg=self.theme['surface'], fg=self.theme['muted'], font=('Segoe UI', 9)).pack(anchor='w', padx=18, pady=(0, 12))
+        add_form = tk.Frame(add_card, bg=self.theme['surface']); add_form.pack(fill='x', padx=18, pady=(0, 8))
+
+        new_key_var   = tk.StringVar()
+        new_label_var = tk.StringVar()
+        new_sr_var    = tk.StringVar(value='0')
+        new_er_var    = tk.StringVar(value='0')
+
+        tk.Label(add_form, text='Key (English, lowercase)', bg=self.theme['surface'], fg=self.theme['muted'], font=('Segoe UI', 9)).grid(row=0, column=0, sticky='w', pady=3)
+        ttk.Entry(add_form, textvariable=new_key_var, width=18).grid(row=0, column=1, sticky='w', padx=(8, 0), pady=3)
+        tk.Label(add_form, text='Label (display name)', bg=self.theme['surface'], fg=self.theme['muted'], font=('Segoe UI', 9)).grid(row=1, column=0, sticky='w', pady=3)
+        ttk.Entry(add_form, textvariable=new_label_var, width=18).grid(row=1, column=1, sticky='w', padx=(8, 0), pady=3)
+        tk.Label(add_form, text='Start row', bg=self.theme['surface'], fg=self.theme['muted'], font=('Segoe UI', 9)).grid(row=2, column=0, sticky='w', pady=3)
+        ttk.Entry(add_form, textvariable=new_sr_var, width=8).grid(row=2, column=1, sticky='w', padx=(8, 0), pady=3)
+        tk.Label(add_form, text='End row', bg=self.theme['surface'], fg=self.theme['muted'], font=('Segoe UI', 9)).grid(row=3, column=0, sticky='w', pady=3)
+        ttk.Entry(add_form, textvariable=new_er_var, width=8).grid(row=3, column=1, sticky='w', padx=(8, 0), pady=3)
+
+        add_msg = tk.Label(add_card, text='', bg=self.theme['surface'], fg=self.theme['danger'], font=('Segoe UI', 9))
+        add_msg.pack(anchor='w', padx=18)
+
+        def do_add_category():
+            key   = new_key_var.get().strip()
+            label = new_label_var.get().strip()
+            if not key or not label:
+                add_msg.config(text='Key and label are both required.', fg=self.theme['danger']); return
+            try:
+                sr = int(new_sr_var.get().strip() or 0)
+                er = int(new_er_var.get().strip() or 0)
+            except ValueError:
+                add_msg.config(text='Row numbers must be integers.', fg=self.theme['danger']); return
+            try:
+                final_key = add_category(key, label, sr, er)
+                add_msg.config(text=f'Category "{final_key}" added.', fg=self.theme['success'])
+                new_key_var.set(''); new_label_var.set(''); new_sr_var.set('0'); new_er_var.set('0')
+                refresh_cat_tree()
+            except Exception as exc:
+                add_msg.config(text=str(exc), fg=self.theme['danger'])
+
+        ttk.Button(add_card, text='Add Category', style='Accent.TButton', command=do_add_category).pack(anchor='w', padx=18, pady=(4, 16))
+
+        # ── Bottom: Category table ───────────────────────────────
+        cat_card = self.card(wrap); cat_card.pack(fill='both', expand=True)
+        top_bar = tk.Frame(cat_card, bg=self.theme['surface']); top_bar.pack(fill='x', padx=18, pady=(14, 8))
+        tk.Label(top_bar, text='Categories', bg=self.theme['surface'], fg=self.theme['text'], font=('Segoe UI', 12, 'bold')).pack(side='left')
+        tk.Label(top_bar, text='Select a row, then use the buttons below.', bg=self.theme['surface'], fg=self.theme['muted'], font=('Segoe UI', 9)).pack(side='left', padx=12)
+
+        cols = ('key', 'label', 'rows', 'status')
+        cat_tree = ttk.Treeview(cat_card, columns=cols, show='headings', height=7)
+        for c, h, w in zip(cols, ['Key', 'Label', 'Excel Rows', 'Status'], [120, 200, 120, 90]):
+            cat_tree.heading(c, text=h); cat_tree.column(c, width=w, anchor='center')
+        cat_tree.pack(fill='both', expand=True, padx=12, pady=(0, 8))
+
+        def refresh_cat_tree():
+            for x in cat_tree.get_children():
+                cat_tree.delete(x)
+            for cat in get_categories(active_only=False):
+                status = '✓ Active' if cat['active'] else '✗ Inactive'
+                rows_str = f'{cat["start_row"]}–{cat["end_row"]}' if cat['start_row'] and cat['end_row'] else '—'
+                cat_tree.insert('', 'end', values=(cat['key'], cat['label'], rows_str, status))
+
+        refresh_cat_tree()
+
+        btn_row = tk.Frame(cat_card, bg=self.theme['surface']); btn_row.pack(fill='x', padx=12, pady=(0, 14))
+
+        def edit_selected():
+            sel = cat_tree.selection()
+            if not sel:
+                messagebox.showinfo('Select', 'Select a category to edit.', parent=self); return
+            key = cat_tree.item(sel[0], 'values')[0]
+            cats = {c['key']: c for c in get_categories(active_only=False)}
+            if key not in cats:
+                return
+            cat = cats[key]
+            self._edit_category_dialog(cat, refresh_cat_tree)
+
+        def remove_selected():
+            sel = cat_tree.selection()
+            if not sel:
+                messagebox.showinfo('Select', 'Select a category to remove.', parent=self); return
+            key = cat_tree.item(sel[0], 'values')[0]
+            if messagebox.askyesno('Remove category?',
+                    f'Deactivate category "{key}"?\n\n'
+                    f'Data is preserved and the category can be restored later.',
+                    parent=self):
+                try:
+                    deactivate_category(key)
+                    refresh_cat_tree()
+                except Exception as exc:
+                    messagebox.showwarning('Cannot remove', str(exc), parent=self)
+
+        def restore_selected():
+            sel = cat_tree.selection()
+            if not sel:
+                messagebox.showinfo('Select', 'Select an inactive category to restore.', parent=self); return
+            key = cat_tree.item(sel[0], 'values')[0]
+            cats = {c['key']: c for c in get_categories(active_only=False)}
+            if key not in cats:
+                return
+            cat = cats[key]
+            if cat['active']:
+                messagebox.showinfo('Already active', f'"{key}" is already active.', parent=self); return
+            try:
+                add_category(key, cat['label'], cat['start_row'], cat['end_row'])
+                refresh_cat_tree()
+            except Exception as exc:
+                messagebox.showerror('Error', str(exc), parent=self)
+
+        ttk.Button(btn_row, text='Edit Selected', command=edit_selected).pack(side='left', padx=(0, 8))
+        ttk.Button(btn_row, text='Remove Selected', style='Danger.TButton', command=remove_selected).pack(side='left', padx=(0, 8))
+        ttk.Button(btn_row, text='Restore Selected', style='Accent.TButton', command=restore_selected).pack(side='left')
+
+    def _edit_category_dialog(self, cat, on_save):
+        """Open a dialog to edit a category's label and row range."""
+        d = tk.Toplevel(self); d.title(f'Edit — {cat["key"]}'); d.geometry('420x300')
+        d.configure(bg=self.theme['bg']); d.transient(self); d.grab_set()
+        tk.Frame(d, bg=self.theme['accent'], height=4).pack(fill='x')
+
+        body = tk.Frame(d, bg=self.theme['bg']); body.pack(fill='both', expand=True, padx=28, pady=22)
+        tk.Label(body, text=f'Edit category: {cat["key"]}', bg=self.theme['bg'], fg=self.theme['text'], font=('Segoe UI', 16, 'bold')).pack(anchor='w')
+        tk.Label(body, text='Change the display label or the Excel row range.', bg=self.theme['bg'], fg=self.theme['muted'], font=('Segoe UI', 9)).pack(anchor='w', pady=(3, 16))
+
+        form = tk.Frame(body, bg=self.theme['bg']); form.pack(fill='x')
+        lbl_var = tk.StringVar(value=cat['label'])
+        sr_var  = tk.StringVar(value=str(cat['start_row']))
+        er_var  = tk.StringVar(value=str(cat['end_row']))
+
+        for r, (txt, var) in enumerate([('Label', lbl_var), ('Start row', sr_var), ('End row', er_var)]):
+            tk.Label(form, text=txt, bg=self.theme['bg'], fg=self.theme['muted'], font=('Segoe UI', 9, 'bold')).grid(row=r, column=0, sticky='w', pady=6)
+            ttk.Entry(form, textvariable=var, width=24).grid(row=r, column=1, sticky='w', padx=(12, 0), pady=6)
+
+        msg = tk.Label(body, text='', bg=self.theme['bg'], fg=self.theme['danger'], font=('Segoe UI', 9)); msg.pack(anchor='w', pady=(10, 0))
+        btns = tk.Frame(body, bg=self.theme['bg']); btns.pack(side='bottom', fill='x', pady=(14, 0))
+        ttk.Button(btns, text='Cancel', command=d.destroy).pack(side='right')
+
+        def save_edit():
+            label = lbl_var.get().strip()
+            if not label:
+                msg.config(text='Label cannot be empty.'); return
+            try:
+                sr = int(sr_var.get().strip() or 0)
+                er = int(er_var.get().strip() or 0)
+            except ValueError:
+                msg.config(text='Row numbers must be integers.'); return
+            update_category(cat['key'], label=label, start_row=sr, end_row=er)
+            on_save()
+            d.destroy()
+
+        ttk.Button(btns, text='Save', style='Accent.TButton', command=save_edit).pack(side='right', padx=8)
+
+
+if __name__ == '__main__':
+    App().mainloop()

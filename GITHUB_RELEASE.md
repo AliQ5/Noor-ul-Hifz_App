@@ -1,28 +1,22 @@
-# Noor-ul-Hifz 2.0
+# Noor-ul-Hifz V4.2.2 — Production Release (Basa'ir Series / بصائر)
 
-Offline student daily monitoring and reporting app for Hifz & Qur'an institutes.
+Official production-ready release of **Noor-ul-Hifz**: Modern Qur'an memorization monitoring, study class management, batch comparative analytics, and daily reporting system powered by an embedded React single-page interface and an offline SQLite backend.
 
-## What's included
-- Fixed-range Excel daily report import
-- Manual student entry
-- Dashboard
-- Collect Reports
-- All Students
-- Local SQLite persistence
-- Same-day replacement/upsert for corrections
-- Future-date protection
-- Offline/private workflow
-- Windows PyInstaller build script
+Help & Support Website: [https://noorulhifz.netlify.app/](https://noorulhifz.netlify.app/)
 
-## Important data location
-When running as a packaged Windows EXE, data is stored at:
-`%LOCALAPPDATA%\Noor-ul-Hifz\student_logs.db`
+## What's New in V4.2.2
+- **Clean Neutral Top Header**:
+  - Removed author attribution from the user-facing UI for a clean institute-ready presentation.
+  - Added dedicated **Help & Support** button linking to [https://noorulhifz.netlify.app/](https://noorulhifz.netlify.app/).
+- **Class-Based Dark/Light Mode Fix**:
+  - Added `@custom-variant dark (&:where(.dark, .dark *));` to Tailwind CSS v4, guaranteeing instant visual switching between Light Mode (Slate canvas) and Dark Mode (Obsidian) regardless of operating system preferences.
+- **Brand Accent Color Picker & Live Palette Preview**:
+  - 8 curated Islamic preset swatches (Royal Blue, Cobalt, Teal, Emerald, Purple, Rose, Amber, Slate).
+  - Custom Hex input with HTML5 color dropper tool.
+  - Live preview widget showing dynamic button, pill, progress bar, and active navigation styles.
+- **Production Hardening & Automated Testing**:
+  - Validated with an automated 57-point brutal test suite covering database schema, WAL mode, settings persistence, category CRUD, batch rosters, duplicate prevention, Excel import/export pipelines, composite scoring calculations, and GUI fallbacks.
 
-Do not upload the database if it contains real student information.
-
-## Build
-Run `BUILD_WINDOWS.bat` on Windows, or use:
-
-`py -m pip install --upgrade pyinstaller openpyxl`
-
-`pyinstaller --noconfirm --clean --windowed --onefile --name "Noor-ul-Hifz" --icon "icon.ico" main.py`
+## Downloads
+- `Noor-ul-Hifz-Setup-4.2.2.exe` — Windows Inno Setup installer
+- `Noor-ul-Hifz-Setup-4.2.2.zip` — Standalone portable Windows executable
