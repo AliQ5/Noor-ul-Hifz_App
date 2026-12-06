@@ -16,8 +16,10 @@ import {
   previewExcelImport, 
   commitExcelImport 
 } from '../api';
+import { useI18n } from '../i18n';
 
 export default function DailyEntry({ onEntrySaved }) {
+  const { t } = useI18n();
   const [subTab, setSubTab] = useState('manual'); // 'manual' | 'excel'
 
   // Manual Form
@@ -37,6 +39,7 @@ export default function DailyEntry({ onEntrySaved }) {
   const [importLoading, setImportLoading] = useState(false);
   const [importError, setImportError] = useState('');
   const [importSuccess, setImportSuccess] = useState('');
+  const [isDragging, setIsDragging] = useState(false);
 
   useEffect(() => {
     loadCategoriesAndBatches();
@@ -127,7 +130,7 @@ export default function DailyEntry({ onEntrySaved }) {
           }`}
         >
           <CalendarPlus className="w-4 h-4" />
-          <span>Manual Student Entry</span>
+          <span>{t('tab_manual_entry')}</span>
         </button>
 
         <button
@@ -139,7 +142,7 @@ export default function DailyEntry({ onEntrySaved }) {
           }`}
         >
           <FileSpreadsheet className="w-4 h-4" />
-          <span>Excel File Import</span>
+          <span>{t('tab_excel_import')}</span>
         </button>
       </div>
 
@@ -283,8 +286,29 @@ export default function DailyEntry({ onEntrySaved }) {
 
             {/* Drop Zone */}
             <div 
-              className="border-2 border-dashed border-slate-200 dark:border-slate-700 rounded-2xl p-8 text-center hover:border-indigo-500 transition-colors cursor-pointer bg-slate-50/50 dark:bg-slate-800/40"
+              className={`border-2 border-dashed rounded-2xl p-8 text-center transition-colors cursor-pointer ${
+                isDragging
+                  ? 'border-indigo-500 bg-indigo-50/50 dark:bg-indigo-950/30'
+                  : 'border-slate-200 dark:border-slate-700 hover:border-indigo-500 bg-slate-50/50 dark:bg-slate-800/40'
+              }`}
               onClick={() => document.getElementById('excel-file-input').click()}
+              onDragOver={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                setIsDragging(true);
+              }}
+              onDragLeave={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                setIsDragging(false);
+              }}
+              onDrop={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                setIsDragging(false);
+                const f = e.dataTransfer?.files?.[0];
+                if (f) handleFileUpload(f);
+              }}
             >
               <Upload className="w-8 h-8 mx-auto text-indigo-500 mb-2" />
               <p className="text-sm font-bold text-slate-800 dark:text-slate-200">
@@ -298,7 +322,11 @@ export default function DailyEntry({ onEntrySaved }) {
                 type="file"
                 accept=".xlsx,.xlsm"
                 className="hidden"
-                onChange={(e) => handleFileUpload(e.target.files[0])}
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  e.target.value = '';
+                  if (f) handleFileUpload(f);
+                }}
               />
             </div>
 
@@ -373,9 +401,9 @@ export default function DailyEntry({ onEntrySaved }) {
                     <tr className="border-b border-slate-100 dark:border-slate-800 text-slate-400 font-bold uppercase tracking-wider">
                       <th className="pb-2">ID</th>
                       <th className="pb-2">Name</th>
-                      <th className="pb-2 text-center">Absent</th>
-                      <th className="pb-2 text-center">Takheer</th>
-                      <th className="pb-2 text-center">Sabaq</th>
+                      {Object.keys(previewData.counts || {}).map(k => (
+                        <th key={k} className="pb-2 text-center">{previewData.cat_labels?.[k] || k}</th>
+                      ))}
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800/60">
@@ -383,9 +411,11 @@ export default function DailyEntry({ onEntrySaved }) {
                       <tr key={i}>
                         <td className="py-2 font-mono font-semibold text-slate-700 dark:text-slate-300">{r.student_id}</td>
                         <td className="py-2 font-bold text-slate-900 dark:text-white">{r.student_name}</td>
-                        <td className="py-2 text-center">{r.absent || 0}</td>
-                        <td className="py-2 text-center">{r.takheer || 0}</td>
-                        <td className="py-2 text-center">{r.sabaq || 0}</td>
+                        {Object.keys(previewData.counts || {}).map(k => (
+                          <td key={k} className="py-2 text-center font-medium">
+                            {r[k] ? <span className="text-red-500 font-bold">1</span> : <span className="text-slate-400">0</span>}
+                          </td>
+                        ))}
                       </tr>
                     ))}
                   </tbody>

@@ -5,7 +5,8 @@ import {
   FileSpreadsheet, 
   UserCheck, 
   Trash2, 
-  Filter 
+  Filter,
+  Upload
 } from 'lucide-react';
 import { 
   getStudentsDirectory, 
@@ -14,8 +15,11 @@ import {
   deleteStudent, 
   exportAllStudents 
 } from '../api';
+import BulkStudentImportModal from '../components/BulkStudentImportModal';
+import { useI18n } from '../i18n';
 
 export default function AllStudents({ setActiveTab }) {
+  const { t } = useI18n();
   const [students, setStudents] = useState([]);
   const [catLabels, setCatLabels] = useState({});
   const [catKeys, setCatKeys] = useState([]);
@@ -25,9 +29,10 @@ export default function AllStudents({ setActiveTab }) {
   const [selectedIds, setSelectedIds] = useState([]);
   const [loading, setLoading] = useState(false);
 
-  // Assign modal
+  // Modals
   const [showAssignModal, setShowAssignModal] = useState(false);
   const [targetBatch, setTargetBatch] = useState('');
+  const [showBulkImportModal, setShowBulkImportModal] = useState(false);
 
   useEffect(() => {
     loadBatches();
@@ -104,7 +109,7 @@ export default function AllStudents({ setActiveTab }) {
             <Search className="w-4 h-4 absolute left-3.5 top-3 text-slate-400" />
             <input
               type="text"
-              placeholder="Search by student name or ID..."
+              placeholder={t('search_students_placeholder')}
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               className="w-full pl-10 pr-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/50 dark:bg-slate-800 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-indigo-600"
@@ -118,8 +123,8 @@ export default function AllStudents({ setActiveTab }) {
               onChange={(e) => setBatchFilter(e.target.value)}
               className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/50 dark:bg-slate-800 text-xs text-slate-800 dark:text-slate-200 focus:outline-none cursor-pointer"
             >
-              <option value="all">All Batches</option>
-              <option value="unassigned">Unassigned Only</option>
+              <option value="all">{t('lbl_all_batches')}</option>
+              <option value="unassigned">{t('lbl_unassigned')}</option>
               {batches.map(b => (
                 <option key={b.name} value={b.name}>{b.name}</option>
               ))}
@@ -128,7 +133,7 @@ export default function AllStudents({ setActiveTab }) {
         </div>
 
         {/* Right: Action Buttons */}
-        <div className="flex items-center gap-2 w-full md:w-auto justify-end">
+        <div className="flex items-center gap-2 w-full md:w-auto justify-end flex-wrap">
           {selectedIds.length > 0 && (
             <button
               onClick={() => {
@@ -138,16 +143,24 @@ export default function AllStudents({ setActiveTab }) {
               className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold flex items-center gap-2 shadow-sm cursor-pointer"
             >
               <UserCheck className="w-4 h-4" />
-              <span>Assign to Batch ({selectedIds.length})</span>
+              <span>{t('assign_to_batch')} ({selectedIds.length})</span>
             </button>
           )}
+
+          <button
+            onClick={() => setShowBulkImportModal(true)}
+            className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold flex items-center gap-2 shadow-sm cursor-pointer"
+          >
+            <Upload className="w-4 h-4" />
+            <span>{t('bulk_import_students')}</span>
+          </button>
 
           <button
             onClick={() => exportAllStudents(batchFilter, searchQuery)}
             className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-2 shadow-sm cursor-pointer"
           >
             <FileSpreadsheet className="w-4 h-4" />
-            <span>Export Directory (.xlsx)</span>
+            <span>{t('export_directory')}</span>
           </button>
         </div>
       </div>
@@ -156,10 +169,10 @@ export default function AllStudents({ setActiveTab }) {
       <div className="p-6 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 shadow-sm overflow-x-auto">
         <div className="flex items-center justify-between mb-4">
           <h3 className="text-base font-bold text-slate-900 dark:text-white">
-            Registered Students Directory
+            {t('registered_students_dir')}
           </h3>
           <span className="text-xs font-bold px-2.5 py-1 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400">
-            {students.length} students found
+            {students.length} {t('students_found')}
           </span>
         </div>
 
@@ -174,9 +187,10 @@ export default function AllStudents({ setActiveTab }) {
                   className="rounded cursor-pointer"
                 />
               </th>
-              <th className="pb-3">Student ID</th>
-              <th className="pb-3">Name</th>
-              <th className="pb-3">Batch / Class</th>
+              <th className="pb-3">{t('col_id')}</th>
+              <th className="pb-3">{t('col_name')}</th>
+              <th className="pb-3">{t('lbl_batch')}</th>
+              <th className="pb-3 text-center">{t('col_age')}</th>
               {catKeys.map(k => (
                 <th key={k} className="pb-3 text-center">{catLabels[k]}</th>
               ))}
@@ -186,7 +200,7 @@ export default function AllStudents({ setActiveTab }) {
           <tbody className="divide-y divide-slate-100 dark:divide-slate-800/60">
             {students.length === 0 ? (
               <tr>
-                <td colSpan={5 + catKeys.length} className="py-12 text-center text-slate-400 text-xs">
+                <td colSpan={6 + catKeys.length} className="py-12 text-center text-slate-400 text-xs">
                   No students found matching your criteria.
                 </td>
               </tr>
@@ -222,6 +236,9 @@ export default function AllStudents({ setActiveTab }) {
                       }`}>
                         {s.batch_name}
                       </span>
+                    </td>
+                    <td className="py-3 text-center text-slate-500 dark:text-slate-400">
+                      {s.age || '—'}
                     </td>
                     {catKeys.map(k => (
                       <td key={k} className="py-3 text-center text-slate-600 dark:text-slate-400 font-medium">
@@ -286,6 +303,17 @@ export default function AllStudents({ setActiveTab }) {
           </div>
         </div>
       )}
+      {/* Bulk Student Import Modal (V4.2.4) */}
+      <BulkStudentImportModal
+        isOpen={showBulkImportModal}
+        onClose={() => setShowBulkImportModal(false)}
+        batches={batches}
+        defaultBatchProp={batchFilter !== 'all' && batchFilter !== 'unassigned' ? batchFilter : ''}
+        onImported={() => {
+          loadBatches();
+          loadStudents();
+        }}
+      />
     </div>
   );
 }

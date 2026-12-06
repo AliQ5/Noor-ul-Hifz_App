@@ -12,7 +12,9 @@ import {
   Check, 
   Upload, 
   Sparkles,
-  Eye
+  Eye,
+  BookOpen,
+  Globe
 } from 'lucide-react';
 import { 
   getSettings, 
@@ -26,6 +28,8 @@ import {
   updateCategory,
   deleteCategory
 } from '../api';
+import { useI18n, LANGUAGES } from '../i18n';
+import GuideBook from '../components/GuideBook';
 
 const PRESET_ICONS = [
   { char: 'ن', label: 'Classic Noon' },
@@ -54,7 +58,8 @@ export default function Settings({
   accentColor = '#4776D8', 
   setAccentColor 
 }) {
-  const [activeSec, setActiveSec] = useState('appearance'); // Default to appearance as requested by user
+  const { lang, setLanguage, t } = useI18n();
+  const [activeSec, setActiveSec] = useState('appearance'); // 'appearance' | 'guide' | 'brand' | 'excel' | 'categories' | 'data'
 
   // Brand Form
   const [appName, setAppName] = useState(settings?.app_name || 'Noor-ul-Hifz');
@@ -219,11 +224,12 @@ export default function Settings({
       {/* Segmented Top Section Bar */}
       <div className="p-1.5 rounded-2xl bg-slate-100 dark:bg-slate-800/80 border border-slate-200/80 dark:border-slate-700/60 inline-flex items-center gap-1 shadow-sm flex-wrap">
         {[
-          { id: 'appearance', label: 'Theme & Appearance', icon: Sun },
-          { id: 'brand', label: 'Brand & Identity', icon: Palette },
-          { id: 'excel', label: 'Excel Import', icon: FileSpreadsheet },
-          { id: 'categories', label: 'Categories Manager', icon: Tag },
-          { id: 'data', label: 'Data & Maintenance', icon: HardDrive },
+          { id: 'appearance', label: t('sec_appearance'), icon: Sun },
+          { id: 'guide', label: t('sec_guide'), icon: BookOpen },
+          { id: 'brand', label: t('sec_brand'), icon: Palette },
+          { id: 'excel', label: t('sec_excel'), icon: FileSpreadsheet },
+          { id: 'categories', label: t('sec_categories'), icon: Tag },
+          { id: 'data', label: t('sec_data'), icon: HardDrive },
         ].map((sec) => {
           const Icon = sec.icon;
           const isCurrent = activeSec === sec.id;
@@ -255,15 +261,69 @@ export default function Settings({
         </div>
       )}
 
-      {/* ── 1. Theme & Appearance Section ── */}
+      {/* ── 0. Guide Book Section (V4.3) ── */}
+      {activeSec === 'guide' && <GuideBook accentColor={accentColor} />}
+
+      {/* ── 1. Language & Appearance Section ── */}
       {activeSec === 'appearance' && (
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
           <div className="lg:col-span-2 space-y-6">
+            {/* Multi-Language Picker (V4.3) */}
+            <div className="p-6 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 shadow-sm space-y-4">
+              <div className="flex items-start justify-between gap-4">
+                <div>
+                  <h3 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                    <Globe className="w-4 h-4 text-indigo-500" />
+                    <span>{t('lang_card_title')}</span>
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">{t('lang_card_desc')}</p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-1">
+                {LANGUAGES.map((l) => {
+                  const isSel = lang === l.code;
+                  return (
+                    <button
+                      key={l.code}
+                      type="button"
+                      onClick={() => {
+                        setLanguage(l.code);
+                        setStatusMsg({ type: 'success', text: `${l.native} (${l.name})` });
+                        setTimeout(() => setStatusMsg(null), 2500);
+                      }}
+                      style={isSel ? { borderColor: accentColor, backgroundColor: `${accentColor}12` } : {}}
+                      className={`p-3.5 rounded-2xl border-2 text-start transition-all cursor-pointer flex flex-col justify-between ${
+                        isSel
+                          ? 'shadow-sm'
+                          : 'border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between w-full">
+                        <span className="text-sm font-black text-slate-900 dark:text-white">{l.native}</span>
+                        {isSel && (
+                          <span
+                            className="w-5 h-5 rounded-full text-white flex items-center justify-center"
+                            style={{ backgroundColor: accentColor }}
+                          >
+                            <Check className="w-3 h-3 stroke-[3]" />
+                          </span>
+                        )}
+                      </div>
+                      <span className="text-[11px] text-slate-500 mt-1">
+                        {l.name} • {l.dir.toUpperCase()}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
             {/* Color Scheme Picker */}
             <div className="p-6 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 shadow-sm space-y-4">
               <div>
                 <h3 className="text-base font-bold text-slate-900 dark:text-white">
-                  Interface Color Scheme
+                  {t('color_scheme_title')}
                 </h3>
                 <p className="text-xs text-slate-500 mt-0.5">
                   Select your preferred workspace aesthetic. Changes apply instantly across the entire application.
@@ -631,7 +691,7 @@ export default function Settings({
                       borderColor: `${accentColor}40` 
                     }}
                   >
-                    V4.2.2
+                    V4.3
                   </span>
                 </div>
               </div>

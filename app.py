@@ -1,16 +1,28 @@
-import sqlite3, re, os, sys, shutil, logging
+import sqlite3, re, os, sys, shutil, logging, tempfile
 from pathlib import Path
 from datetime import datetime, date, timedelta
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 from openpyxl import load_workbook, Workbook
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+from openpyxl.chart import BarChart, PieChart, LineChart, Reference
+from openpyxl.utils import get_column_letter
 
 try:
     from PIL import Image, ImageTk
     PIL_AVAILABLE = True
 except ImportError:
     PIL_AVAILABLE = False
+
+try:
+    from reportlab.lib.pagesizes import A4, letter
+    from reportlab.lib import colors
+    from reportlab.pdfgen import canvas
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, Image as RLImage, KeepTogether, HRFlowable
+    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+    REPORTLAB_AVAILABLE = True
+except ImportError:
+    REPORTLAB_AVAILABLE = False
 
 APP_DIR = Path(__file__).resolve().parent
 
@@ -55,6 +67,7 @@ DEFAULT_IMPORT_SETTINGS = {
     'theme_mode':          'light',
     'accent_color':        '#4776D8',
     'font_scale':          'normal',
+    'language':            'en',
     'app_name':            'Noor-ul-Hifz',
     'app_subtitle':        'نور الحفظ',
     'app_icon_type':       'preset',        # 'preset', 'custom_text', 'custom_image'
@@ -233,7 +246,8 @@ def init_db():
 
         c.execute('''CREATE TABLE IF NOT EXISTS students(
             student_id TEXT PRIMARY KEY, student_name TEXT DEFAULT '',
-            batch_name TEXT DEFAULT '', updated_at TEXT)''')
+            batch_name TEXT DEFAULT '', age TEXT DEFAULT '',
+            sort_order INTEGER DEFAULT 0, updated_at TEXT)''')
 
         c.execute('''CREATE TABLE IF NOT EXISTS batches(
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -241,11 +255,16 @@ def init_db():
             description TEXT DEFAULT '',
             created_at TEXT)''')
 
-        # Ensure students table has batch_name column if created earlier
+        # Ensure students table has batch_name, age, and sort_order columns if created earlier
         student_cols = {info[1] for info in c.execute('PRAGMA table_info(students)').fetchall()}
         if 'batch_name' not in student_cols:
             c.execute('ALTER TABLE students ADD COLUMN batch_name TEXT DEFAULT ""')
+        if 'age' not in student_cols:
+            c.execute('ALTER TABLE students ADD COLUMN age TEXT DEFAULT ""')
+        if 'sort_order' not in student_cols:
+            c.execute('ALTER TABLE students ADD COLUMN sort_order INTEGER DEFAULT 0')
         c.execute('CREATE INDEX IF NOT EXISTS idx_students_batch ON students(batch_name)')
+        c.execute('CREATE INDEX IF NOT EXISTS idx_students_sort ON students(batch_name, sort_order)')
 
         c.execute('''CREATE TABLE IF NOT EXISTS categories(
             key TEXT PRIMARY KEY, label TEXT NOT NULL,
@@ -281,6 +300,7 @@ def init_db():
 
         if row and row['version'] < DB_VERSION:
             c.execute('UPDATE db_version SET version=?', (DB_VERSION,))
+    seed_sample_records_if_empty()
 
 def migrate_legacy_db():
     if not getattr(sys, 'frozen', False):
@@ -359,6 +379,145 @@ def get_app_settings():
 def save_app_setting(key, value):
     with conn() as c:
         c.execute('INSERT OR REPLACE INTO app_settings(key,value) VALUES(?,?)', (key, str(value)))
+
+def get_branding_logo_path():
+    """Returns local path to custom or default branding logo, converted to PNG if needed for ReportLab/PDF."""
+    settings = get_app_settings()
+    custom_path = settings.get('app_icon_image_path', '').strip()
+    if custom_path and Path(custom_path).exists():
+        p = Path(custom_path)
+        if p.suffix.lower() in ('.png', '.jpg', '.jpeg'):
+            return str(p)
+        try:
+            if PIL_AVAILABLE:
+                im = Image.open(p)
+                tmp = tempfile.NamedTemporaryFile(suffix='.png', delete=False)
+                im.convert('RGBA').save(tmp.name, format='PNG')
+                return tmp.name
+        except Exception:
+            pass
+
+    ico_path = APP_DIR / 'icon.ico'
+    if ico_path.exists():
+        try:
+            if PIL_AVAILABLE:
+                im = Image.open(ico_path)
+                tmp = tempfile.NamedTemporaryFile(suffix='.png', delete=False)
+                im.convert('RGBA').save(tmp.name, format='PNG')
+                return tmp.name
+        except Exception:
+            pass
+
+    hero_path = APP_DIR / 'frontend' / 'src' / 'assets' / 'hero.png'
+    if hero_path.exists():
+        return str(hero_path)
+
+    return None
+
+if REPORTLAB_AVAILABLE:
+    class NumberedCanvas(canvas.Canvas):
+        """Two-pass ReportLab Canvas that prints 'Page X of Y' and official footer."""
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._saved_page_states = []
+
+        def showPage(self):
+            self._saved_page_states.append(dict(self.__dict__))
+            self._startPage()
+
+        def save(self):
+            num_pages = len(self._saved_page_states)
+            for state in self._saved_page_states:
+                self.__dict__.update(state)
+                self.draw_page_decorations(num_pages)
+                super().showPage()
+            super().save()
+
+        def draw_page_decorations(self, page_count):
+            self.saveState()
+            self.setFont('Helvetica', 8)
+            self.setFillColor(colors.HexColor('#64748B'))
+            self.setStrokeColor(colors.HexColor('#CBD5E1'))
+            self.setLineWidth(0.5)
+            self.line(36, 32, A4[0] - 36, 32)
+            self.drawString(36, 20, 'Noor-ul-Hifz V4.3 • Official Academic Performance Record')
+            page_text = f'Page {self._pageNumber} of {page_count}'
+            self.drawRightString(A4[0] - 36, 20, page_text)
+            self.restoreState()
+
+def seed_sample_records_if_empty():
+    """Ensures fresh installations have realistic demo data ready for instant report generation."""
+    with conn() as c:
+        today_str = date.today().isoformat()
+        cnt = c.execute('SELECT COUNT(*) n FROM daily_logs WHERE log_date=?', (today_str,)).fetchone()['n']
+        if cnt == 0:
+            yesterday_str = (date.today() - timedelta(days=1)).isoformat()
+            prev2_str = (date.today() - timedelta(days=2)).isoformat()
+            now = datetime.now().isoformat(timespec='seconds')
+
+            # Ensure sample batches exist
+            c.execute('INSERT OR IGNORE INTO batches(name, description, created_at) VALUES (?, ?, ?)',
+                      ('Hifz Morning (حفظ صبح)', 'Morning Qur\'an Memorization Class', now))
+            c.execute('INSERT OR IGNORE INTO batches(name, description, created_at) VALUES (?, ?, ?)',
+                      ('Nazira Evening (ناظرہ شام)', 'Evening Foundation & Recitation Class', now))
+
+            sample_students = [
+                ('101', 'Muhammad Ahmad (محمد احمد)', 'Hifz Morning (حفظ صبح)'),
+                ('102', 'Abdullah Khan (عبداللہ خان)', 'Hifz Morning (حفظ صبح)'),
+                ('103', 'Zaid Ali (زید علی)', 'Hifz Morning (حفظ صبح)'),
+                ('104', 'Hamza Tariq (حمزہ طارق)', 'Hifz Morning (حفظ صبح)'),
+                ('105', 'Usman Ghani (عثمان غنی)', 'Hifz Morning (حفظ صبح)'),
+                ('106', 'Bilal Hassan (بلال حسن)', 'Nazira Evening (ناظرہ شام)'),
+                ('107', 'Abdur Rahman (عبدالرحمن)', 'Nazira Evening (ناظرہ شام)'),
+                ('108', 'Ibrahim Qasim (ابراہیم قاسم)', 'Nazira Evening (ناظرہ شام)'),
+                ('109', 'Talha Zubair (طلحہ زبیر)', 'Nazira Evening (ناظرہ شام)'),
+                ('110', 'Omar Farooq (عمر فاروق)', 'Nazira Evening (ناظرہ شام)'),
+            ]
+            for sid, sname, bname in sample_students:
+                c.execute('INSERT OR IGNORE INTO students(student_id, student_name, batch_name, updated_at) VALUES (?, ?, ?, ?)',
+                          (sid, sname, bname, now))
+
+            sample_logs = [
+                # Today (Absent: 102, 105, 108 | Takheer: 103, 107 | Sabaq: 104)
+                (today_str, '101', 'Muhammad Ahmad (محمد احمد)', 0, 0, 0, 0, 0),
+                (today_str, '102', 'Abdullah Khan (عبداللہ خان)', 1, 0, 0, 0, 0),
+                (today_str, '103', 'Zaid Ali (زید علی)', 0, 1, 0, 0, 0),
+                (today_str, '104', 'Hamza Tariq (حمزہ طارق)', 0, 0, 1, 0, 0),
+                (today_str, '105', 'Usman Ghani (عثمان غنی)', 1, 0, 0, 0, 0),
+                (today_str, '106', 'Bilal Hassan (بلال حسن)', 0, 0, 0, 0, 0),
+                (today_str, '107', 'Abdur Rahman (عبدالرحمن)', 0, 1, 0, 0, 0),
+                (today_str, '108', 'Ibrahim Qasim (ابراہیم قاسم)', 1, 0, 0, 0, 0),
+                (today_str, '109', 'Talha Zubair (طلحہ زبیر)', 0, 0, 0, 0, 0),
+                (today_str, '110', 'Omar Farooq (عمر فاروق)', 0, 0, 0, 0, 0),
+
+                # Yesterday
+                (yesterday_str, '101', 'Muhammad Ahmad (محمد احمد)', 0, 0, 0, 0, 0),
+                (yesterday_str, '102', 'Abdullah Khan (عبداللہ خان)', 0, 1, 0, 0, 0),
+                (yesterday_str, '103', 'Zaid Ali (زید علی)', 0, 0, 0, 0, 0),
+                (yesterday_str, '104', 'Hamza Tariq (حمزہ طارق)', 0, 0, 0, 0, 0),
+                (yesterday_str, '105', 'Usman Ghani (عثمان غنی)', 1, 0, 0, 0, 0),
+                (yesterday_str, '106', 'Bilal Hassan (بلال حسن)', 0, 0, 1, 0, 0),
+                (yesterday_str, '107', 'Abdur Rahman (عبدالرحمن)', 0, 0, 0, 0, 0),
+                (yesterday_str, '108', 'Ibrahim Qasim (ابراہیم قاسم)', 0, 0, 0, 0, 0),
+                (yesterday_str, '109', 'Talha Zubair (طلحہ زبیر)', 1, 0, 0, 0, 0),
+                (yesterday_str, '110', 'Omar Farooq (عمر فاروق)', 0, 0, 0, 0, 0),
+
+                # 2 Days Ago
+                (prev2_str, '101', 'Muhammad Ahmad (محمد احمد)', 0, 0, 0, 0, 0),
+                (prev2_str, '102', 'Abdullah Khan (عبداللہ خان)', 0, 0, 0, 0, 0),
+                (prev2_str, '103', 'Zaid Ali (زید علی)', 1, 0, 0, 0, 0),
+                (prev2_str, '104', 'Hamza Tariq (حمزہ طارق)', 0, 0, 0, 0, 0),
+                (prev2_str, '105', 'Usman Ghani (عثمان غنی)', 0, 1, 0, 0, 0),
+                (prev2_str, '106', 'Bilal Hassan (بلال حسن)', 0, 0, 0, 0, 0),
+                (prev2_str, '107', 'Abdur Rahman (عبدالرحمن)', 0, 0, 0, 0, 0),
+                (prev2_str, '108', 'Ibrahim Qasim (ابراہیم قاسم)', 1, 0, 0, 0, 0),
+                (prev2_str, '109', 'Talha Zubair (طلحہ زبیر)', 0, 0, 0, 0, 0),
+                (prev2_str, '110', 'Omar Farooq (عمر فاروق)', 0, 0, 0, 0, 0),
+            ]
+            for lg in sample_logs:
+                c.execute('''INSERT OR IGNORE INTO daily_logs
+                    (log_date, student_id, student_name, absent, takheer, sabaq, sabaqi, manzil, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)''', (*lg, now))
 
 # ── Filtering & Data Access ──────────────────────────────────────
 
@@ -470,51 +629,313 @@ def delete_batch(name):
         c.execute('DELETE FROM batches WHERE LOWER(name)=LOWER(?)', (name,))
         c.execute('UPDATE students SET batch_name="" WHERE LOWER(batch_name)=LOWER(?)', (name,))
 
-def get_students_for_batch(batch_filter='all', search_query=''):
+def get_students_for_batch(batch_filter='all', search_query='', filter_mode='all', date_val=None, start_date=None, end_date=None, week=None, month=None, year=None, category_filter=''):
     cat_keys = get_category_keys()
-    sums = ','.join(f'COALESCE(SUM(d."{k}"),0) "{k}"' for k in cat_keys)
+    sums = ','.join(f'COALESCE(SUM(dl."{k}"),0) "{k}"' for k in cat_keys)
     q = search_query.strip().lower()
-    search_cond = ''
-    params = []
+    where_clauses = []
+    where_params = []
+
+    if batch_filter == 'unassigned':
+        where_clauses.append('(s.batch_name IS NULL OR TRIM(s.batch_name) = "")')
+    elif batch_filter != 'all':
+        where_clauses.append('LOWER(COALESCE(s.batch_name, "")) = LOWER(?)')
+        where_params.append(batch_filter)
 
     if q:
-        search_cond = 'AND (LOWER(s.student_id) LIKE ? OR LOWER(s.student_name) LIKE ?)'
-        params.extend([f'%{q}%', f'%{q}%'])
+        where_clauses.append('(LOWER(s.student_id) LIKE ? OR LOWER(s.student_name) LIKE ?)')
+        where_params.extend([f'%{q}%', f'%{q}%'])
 
+    date_clauses, date_params, _ = _resolve_timeframe_sql(
+        filter_mode=filter_mode or 'all',
+        date_val=date_val,
+        start_date=start_date,
+        end_date=end_date,
+        week=week,
+        month=month,
+        year=year
+    )
+    join_date_sql = (' AND ' + ' AND '.join(date_clauses)) if date_clauses else ''
+
+    having_sql = ''
+    cat_f = (category_filter or '').strip()
+    if cat_f and cat_f != 'all':
+        if cat_f == 'any_issue' and cat_keys:
+            sum_expr = ' + '.join(f'COALESCE(SUM(dl."{k}"),0)' for k in cat_keys)
+            having_sql = f'HAVING ({sum_expr}) > 0'
+        elif cat_f in cat_keys:
+            having_sql = f'HAVING COALESCE(SUM(dl."{cat_f}"),0) > 0'
+
+    where_sql = ('WHERE ' + ' AND '.join(where_clauses)) if where_clauses else ''
+    order_sql = '''
+        ORDER BY
+            CASE WHEN COALESCE(s.sort_order, 0) > 0 THEN 0 ELSE 1 END ASC,
+            COALESCE(s.sort_order, 0) ASC,
+            CASE WHEN s.student_id GLOB '[0-9]*' THEN CAST(s.student_id AS INTEGER) ELSE 999999999 END ASC,
+            s.student_id ASC
+    '''
+
+    sql = f'''
+        SELECT s.student_id, s.student_name, COALESCE(s.batch_name, "") as batch_name,
+               COALESCE(s.age, "") as age, COALESCE(s.sort_order, 0) as sort_order,
+               COUNT(dl.log_date) as total_logs, {sums}
+        FROM students s
+        LEFT JOIN daily_logs dl ON dl.student_id = s.student_id {join_date_sql}
+        {where_sql}
+        GROUP BY s.student_id, s.student_name, s.batch_name, s.age, s.sort_order
+        {having_sql}
+        {order_sql}
+    '''
     with conn() as c:
-        if batch_filter == 'all':
-            sql = f'''
-                SELECT s.student_id, s.student_name, COALESCE(s.batch_name, "") as batch_name,
-                       COUNT(d.log_date) as total_logs, {sums}
-                FROM students s
-                LEFT JOIN daily_logs d ON d.student_id = s.student_id
-                WHERE 1=1 {search_cond}
-                GROUP BY s.student_id, s.student_name, s.batch_name
-                ORDER BY s.student_id
-            '''
-            return c.execute(sql, params).fetchall()
-        elif batch_filter == 'unassigned':
-            sql = f'''
-                SELECT s.student_id, s.student_name, COALESCE(s.batch_name, "") as batch_name,
-                       COUNT(d.log_date) as total_logs, {sums}
-                FROM students s
-                LEFT JOIN daily_logs d ON d.student_id = s.student_id
-                WHERE (s.batch_name IS NULL OR TRIM(s.batch_name) = "") {search_cond}
-                GROUP BY s.student_id, s.student_name, s.batch_name
-                ORDER BY s.student_id
-            '''
-            return c.execute(sql, params).fetchall()
+        return c.execute(sql, date_params + where_params).fetchall()
+
+def reorder_batch_students(batch_name, ordered_student_ids):
+    """Persist custom user-defined display sequence for students inside a batch."""
+    if not ordered_student_ids:
+        return
+    now = datetime.now().isoformat(timespec='seconds')
+    with conn() as c:
+        idx = 1
+        seen = set()
+        for sid in ordered_student_ids:
+            sid_s = str(sid).strip()
+            if not sid_s or sid_s in seen:
+                continue
+            seen.add(sid_s)
+            if batch_name and batch_name not in ('all', 'unassigned'):
+                c.execute(
+                    'UPDATE students SET sort_order=?, updated_at=? WHERE student_id=? AND LOWER(COALESCE(batch_name, ""))=LOWER(?)',
+                    (idx, now, sid_s, batch_name)
+                )
+            else:
+                c.execute(
+                    'UPDATE students SET sort_order=?, updated_at=? WHERE student_id=?',
+                    (idx, now, sid_s)
+                )
+            idx += 1
+
+        # Ensure any remaining students in the batch (e.g. if filtered) sit cleanly after ordered list
+        if batch_name and batch_name not in ('all', 'unassigned'):
+            remaining = c.execute(
+                'SELECT student_id FROM students WHERE LOWER(COALESCE(batch_name, ""))=LOWER(?) ORDER BY CASE WHEN COALESCE(sort_order,0)>0 THEN 0 ELSE 1 END, sort_order ASC, student_id ASC',
+                (batch_name,)
+            ).fetchall()
+            for r in remaining:
+                if r['student_id'] not in seen:
+                    c.execute('UPDATE students SET sort_order=?, updated_at=? WHERE student_id=?', (idx, now, r['student_id']))
+                    idx += 1
+
+def reset_batch_order(batch_name):
+    """Reset custom sort_order for students in a batch back to default sequence."""
+    now = datetime.now().isoformat(timespec='seconds')
+    with conn() as c:
+        if batch_name and batch_name not in ('all', 'unassigned'):
+            c.execute('UPDATE students SET sort_order=0, updated_at=? WHERE LOWER(COALESCE(batch_name, ""))=LOWER(?)', (now, batch_name))
         else:
-            sql = f'''
-                SELECT s.student_id, s.student_name, COALESCE(s.batch_name, "") as batch_name,
-                       COUNT(d.log_date) as total_logs, {sums}
-                FROM students s
-                LEFT JOIN daily_logs d ON d.student_id = s.student_id
-                WHERE LOWER(s.batch_name) = LOWER(?) {search_cond}
-                GROUP BY s.student_id, s.student_name, s.batch_name
-                ORDER BY s.student_id
-            '''
-            return c.execute(sql, [batch_filter] + params).fetchall()
+            c.execute('UPDATE students SET sort_order=0, updated_at=?', (now,))
+
+def inspect_student_excel(path, sheet_name=None, header_row=None):
+    """Inspect an Excel file for bulk student roster import and auto-suggest column mappings."""
+    wb = load_workbook(path, data_only=True)
+    try:
+        sheets = list(wb.sheetnames)
+        if not sheets:
+            raise ValueError('The Excel file contains no worksheets.')
+        selected_sheet = sheet_name if (sheet_name and sheet_name in sheets) else sheets[0]
+        ws = wb[selected_sheet]
+
+        max_col = min(ws.max_column or 1, 30)
+        max_row = ws.max_row or 0
+
+        # Auto-detect header row in rows 1..5 if not explicitly supplied
+        id_aliases = {'id', 'student id', 'student_id', 'studentid', 'roll', 'roll no', 'roll_no', 'reg no', 'شناختی نمبر', 'طالب علم نمبر', 'نمبر شمار'}
+        name_aliases = {'name', 'student name', 'student_name', 'studentname', 'full name', 'fullname', 'نام', 'طالب علم کا نام', 'طالب علم'}
+        batch_aliases = {'batch', 'batch name', 'batch_name', 'class', 'class name', 'group', 'grade', 'section', 'کلاس', 'درجہ', 'شعبہ', 'بیچ'}
+        age_aliases = {'age', 'student age', 'years', 'عمر'}
+
+        detected_header_row = 1
+        if header_row is not None and int(header_row) >= 1:
+            detected_header_row = int(header_row)
+        else:
+            for r in range(1, min(max_row, 6) + 1):
+                hits = 0
+                for c in range(1, max_col + 1):
+                    val = norm(ws.cell(row=r, column=c).value).lower()
+                    if not val:
+                        continue
+                    if (val in id_aliases or val in name_aliases or val in batch_aliases or val in age_aliases
+                            or any(k in val for k in ['student id', 'student name', 'roll', 'batch', 'class', 'age', 'شناختی', 'نام', 'عمر'])):
+                        hits += 1
+                if hits >= 2:
+                    detected_header_row = r
+                    break
+
+        columns = []
+        suggested = {'student_id': '', 'student_name': '', 'batch_name': '', 'age': ''}
+        for c in range(1, max_col + 1):
+            col_letter = get_column_letter(c)
+            hdr_val = norm(ws.cell(row=detected_header_row, column=c).value) if max_row >= detected_header_row else ''
+            samples = []
+            for r in range(detected_header_row + 1, min(max_row, detected_header_row + 5) + 1):
+                sv = norm(ws.cell(row=r, column=c).value)
+                if sv:
+                    samples.append(sv)
+            if not hdr_val and not samples:
+                continue
+            columns.append({
+                'col_letter': col_letter,
+                'col_index': c,
+                'header': hdr_val or f'Column {col_letter}',
+                'samples': samples[:3]
+            })
+
+            hl = hdr_val.lower()
+            if not suggested['student_id'] and (hl in id_aliases or any(a in hl for a in ['student id', 'student_id', 'roll', 'شناختی'])):
+                suggested['student_id'] = col_letter
+            elif not suggested['student_name'] and (hl in name_aliases or any(a in hl for a in ['student name', 'student_name', 'full name', 'نام'])):
+                suggested['student_name'] = col_letter
+            elif not suggested['batch_name'] and (hl in batch_aliases or any(a in hl for a in ['batch', 'class', 'grade', 'section', 'کلاس', 'بیچ', 'شعبہ'])):
+                suggested['batch_name'] = col_letter
+            elif not suggested['age'] and (hl in age_aliases or any(a in hl for a in ['age', 'عمر'])):
+                suggested['age'] = col_letter
+
+        # Fallback suggestions if headers weren't explicit
+        if not suggested['student_id'] and len(columns) >= 1:
+            suggested['student_id'] = columns[0]['col_letter']
+        if not suggested['student_name'] and len(columns) >= 2:
+            suggested['student_name'] = columns[1]['col_letter']
+
+        preview_rows = []
+        start_data = detected_header_row + 1 if max_row > detected_header_row else 1
+        for r in range(start_data, min(max_row, start_data + 14) + 1):
+            row_obj = {'_row': r}
+            has_any = False
+            for col in columns:
+                v = norm(ws.cell(row=r, column=col['col_index']).value)
+                row_obj[col['col_letter']] = v
+                if v:
+                    has_any = True
+            if has_any:
+                preview_rows.append(row_obj)
+
+        non_empty_rows = max(0, max_row - detected_header_row)
+        return {
+            'sheets': sheets,
+            'selected_sheet': selected_sheet,
+            'header_row': detected_header_row,
+            'columns': columns,
+            'suggested_mapping': suggested,
+            'preview_rows': preview_rows,
+            'estimated_rows': non_empty_rows,
+        }
+    finally:
+        wb.close()
+
+def bulk_import_students(path, mapping, sheet_name=None, header_row=1, has_headers=True, default_batch=''):
+    """Import students in bulk using user-specified column mapping (ID, Name, optional Batch, optional Age)."""
+    id_col = (mapping.get('student_id') or '').strip().upper()
+    name_col = (mapping.get('student_name') or '').strip().upper()
+    batch_col = (mapping.get('batch_name') or '').strip().upper()
+    age_col = (mapping.get('age') or '').strip().upper()
+    def_batch = (default_batch or '').strip()
+
+    if not id_col or not name_col:
+        raise ValueError('Please map both Student ID and Student Name columns.')
+
+    wb = load_workbook(path, data_only=True)
+    try:
+        sheets = list(wb.sheetnames)
+        if not sheets:
+            raise ValueError('The workbook has no sheets.')
+        target_sheet = sheet_name if (sheet_name and sheet_name in sheets) else sheets[0]
+        ws = wb[target_sheet]
+
+        start_row = (int(header_row) + 1) if has_headers else 1
+        records = []
+        for r in range(start_row, (ws.max_row or 0) + 1):
+            try:
+                sid = norm(ws[f'{id_col}{r}'].value)
+                sname = norm(ws[f'{name_col}{r}'].value)
+            except Exception:
+                continue
+            if not sid:
+                continue
+            if not sname:
+                sname = f'Student {sid}'
+
+            b_val = ''
+            if batch_col:
+                try:
+                    b_val = norm(ws[f'{batch_col}{r}'].value)
+                except Exception:
+                    b_val = ''
+            if not b_val:
+                b_val = def_batch
+
+            a_val = ''
+            if age_col:
+                try:
+                    a_val = norm(ws[f'{age_col}{r}'].value)
+                except Exception:
+                    a_val = ''
+
+            records.append({
+                'student_id': sid,
+                'student_name': sname,
+                'batch_name': b_val,
+                'age': a_val,
+            })
+
+        if not records:
+            raise ValueError('No valid student rows found using the selected column mapping.')
+
+        now = datetime.now().isoformat(timespec='seconds')
+        created_batches = []
+        inserted_count = 0
+        updated_count = 0
+
+        with conn() as c:
+            # Ensure all referenced batches exist in batches table
+            existing_batches = {
+                r['name'].lower(): r['name']
+                for r in c.execute('SELECT name FROM batches').fetchall()
+            }
+            for rec in records:
+                b = rec['batch_name'].strip()
+                if b and b.lower() not in existing_batches:
+                    c.execute('INSERT INTO batches(name, description, created_at) VALUES(?,?,?)',
+                              (b, 'Imported via Bulk Student Import', now))
+                    existing_batches[b.lower()] = b
+                    created_batches.append(b)
+                elif b:
+                    rec['batch_name'] = existing_batches[b.lower()]
+
+                existing_stu = c.execute(
+                    'SELECT student_id FROM students WHERE student_id=?', (rec['student_id'],)
+                ).fetchone()
+                if existing_stu:
+                    updated_count += 1
+                else:
+                    inserted_count += 1
+
+                c.execute('''
+                    INSERT INTO students(student_id, student_name, batch_name, age, sort_order, updated_at)
+                    VALUES(?,?,?,?,0,?)
+                    ON CONFLICT(student_id) DO UPDATE SET
+                        student_name=CASE WHEN excluded.student_name<>'' THEN excluded.student_name ELSE students.student_name END,
+                        batch_name=CASE WHEN excluded.batch_name<>'' THEN excluded.batch_name ELSE students.batch_name END,
+                        age=CASE WHEN excluded.age<>'' THEN excluded.age ELSE students.age END,
+                        updated_at=excluded.updated_at
+                ''', (rec['student_id'], rec['student_name'], rec['batch_name'], rec['age'], now))
+
+        return {
+            'total_processed': len(records),
+            'inserted_count': inserted_count,
+            'updated_count': updated_count,
+            'created_batches': created_batches,
+        }
+    finally:
+        wb.close()
 
 def assign_student_batch(student_id, batch_name):
     with conn() as c:
@@ -533,8 +954,23 @@ def get_student_batch_info(student_id):
     with conn() as c:
         return c.execute('SELECT student_id, student_name, COALESCE(batch_name, "") as batch_name FROM students WHERE student_id=?', (student_id,)).fetchone()
 
-def export_batch_report(batch_name, path):
-    rows = get_students_for_batch(batch_name)
+def export_batch_report(batch_name, path, filter_mode='all', date_val=None, start_date=None, end_date=None, week=None, month=None, year=None, category_filter=''):
+    rows = get_students_for_batch(
+        batch_name,
+        filter_mode=filter_mode,
+        date_val=date_val,
+        start_date=start_date,
+        end_date=end_date,
+        week=week,
+        month=month,
+        year=year,
+        category_filter=category_filter
+    )
+    _, _, tf_label = _resolve_timeframe_sql(
+        filter_mode=filter_mode or 'all',
+        date_val=date_val, start_date=start_date, end_date=end_date,
+        week=week, month=month, year=year
+    )
     cat_keys = get_category_keys()
     cat_labels = get_category_labels()
 
@@ -552,20 +988,21 @@ def export_batch_report(batch_name, path):
     if batch_name == 'unassigned':
         display_batch = 'Unassigned Students'
 
-    ws.append([f'{app_title} V4.2.2 — Batch / Class Roster Report'])
+    ws.append([f'{app_title} V4.3 — Batch / Class Roster Report'])
     ws.append(['Batch / Class:', display_batch,
+               'Timeframe:', tf_label,
                'Total Students:', len(rows),
                'Exported On:', datetime.now().strftime('%Y-%m-%d %H:%M')])
     ws.append([])
 
-    headers = ['Student ID', 'Student Name', 'Batch / Class', 'Total Logs'] + [cat_labels[k] for k in cat_keys]
+    headers = ['Student ID', 'Student Name', 'Batch / Class', 'Age', 'Total Logs'] + [cat_labels[k] for k in cat_keys]
     ws.append(headers)
     for cell in ws[4]:
         cell.font = header_font
         cell.fill = header_fill
 
     for r in rows:
-        ws.append([r['student_id'], r['student_name'], r['batch_name'] or 'Unassigned', r['total_logs']] + [r[k] for k in cat_keys])
+        ws.append([r['student_id'], r['student_name'], r['batch_name'] or 'Unassigned', r['age'] or '', r['total_logs']] + [r[k] for k in cat_keys])
 
     ws.freeze_panes = 'A5'
     wb.save(path)
@@ -616,46 +1053,40 @@ def compute_performance_score(total_logs, cat_totals, cat_keys):
         return score, 'Needs Attention (يحتاج تحسين)', '#EF4444'
 
 
-def get_batch_comparison_data(timeframe='month', custom_val=None):
+def get_batch_comparison_data(timeframe='month', custom_val=None, date_val=None, start_date=None, end_date=None, week=None, month=None, year=None):
     """
     Fetches comparative performance stats for all batches across:
-    - timeframe: 'day', 'week', 'month', 'year', 'all'
+    - timeframe: 'today'/'day', 'yesterday', 'date', 'range', 'week', 'month', 'year', 'all'
     """
-    today = date.today()
-    where_sql = ''
-    params = []
+    f_mode = 'today' if timeframe == 'day' else (timeframe or 'month')
+    d_val = date_val or (custom_val if f_mode in ('today', 'date') else None)
+    m_val = month or (custom_val if f_mode == 'month' else None)
+    y_val = year or (custom_val if f_mode == 'year' else None)
 
-    if timeframe == 'day':
-        target_date = custom_val or today.isoformat()
-        where_sql = 'WHERE l.log_date = ?'
-        params.append(target_date)
-    elif timeframe == 'week':
-        s_date = today - timedelta(days=today.weekday())
-        e_date = s_date + timedelta(days=6)
-        where_sql = 'WHERE l.log_date BETWEEN ? AND ?'
-        params.extend([s_date.isoformat(), e_date.isoformat()])
-    elif timeframe == 'month':
-        m_str = custom_val or today.strftime('%Y-%m')
-        where_sql = "WHERE strftime('%Y-%m', l.log_date) = ?"
-        params.append(m_str)
-    elif timeframe == 'year':
-        y_str = custom_val or today.strftime('%Y')
-        where_sql = "WHERE strftime('%Y', l.log_date) = ?"
-        params.append(y_str)
+    date_clauses, params, _ = _resolve_timeframe_sql(
+        filter_mode=f_mode,
+        date_val=d_val,
+        start_date=start_date,
+        end_date=end_date,
+        week=week,
+        month=m_val,
+        year=y_val
+    )
+    join_date_sql = (' AND ' + ' AND '.join(date_clauses)) if date_clauses else ''
 
     cat_keys = get_category_keys()
-    cat_cols_sql = ', '.join([f'COALESCE(SUM(l.{k}), 0) as {k}' for k in cat_keys])
+    cat_cols_sql = ', '.join([f'COALESCE(SUM(dl.{k}), 0) as {k}' for k in cat_keys])
 
     sql = f'''
         SELECT 
             b.name as batch_name,
             COALESCE(b.description, '') as description,
             COUNT(DISTINCT s.student_id) as enrolled_students,
-            COUNT(l.log_date) as total_logs,
+            COUNT(dl.log_date) as total_logs,
             {cat_cols_sql}
         FROM batches b
         LEFT JOIN students s ON LOWER(s.batch_name) = LOWER(b.name)
-        LEFT JOIN daily_logs l ON l.student_id = s.student_id {where_sql.replace('WHERE', 'AND') if where_sql else ''}
+        LEFT JOIN daily_logs dl ON dl.student_id = s.student_id {join_date_sql}
         GROUP BY b.id, b.name
         ORDER BY b.name ASC
     '''
@@ -701,7 +1132,7 @@ def export_batch_comparison_report(filepath, timeframe_label, stats, cat_keys, c
     zebra_fill = PatternFill(start_color='F8FAFC', end_color='F8FAFC', fill_type='solid')
     gold_fill = PatternFill(start_color='FEF3C7', end_color='FEF3C7', fill_type='solid')
 
-    ws.append([f"{app_title} V4.2.2 — Batch Comparative Analytics & Progress Report"])
+    ws.append([f"{app_title} V4.3 — Batch Comparative Analytics & Progress Report"])
     ws.cell(1, 1).font = title_font
     ws.append([f"Timeframe: {timeframe_label}", f"Exported: {datetime.now().strftime('%Y-%m-%d %H:%M')}", f"Total Batches: {len(stats)}"])
     ws.append([])
@@ -723,9 +1154,9 @@ def export_batch_comparison_report(filepath, timeframe_label, stats, cat_keys, c
             r['description'],
             r['enrolled_students'],
             r['total_logs'],
-            f"{r['score']}%",
+            r['score'],
             r['grade'],
-            f"{r['attendance_rate']}%"
+            r['attendance_rate']
         ] + [r.get(k, 0) for k in cat_keys]
         ws.append(row_vals)
         r_idx = header_row + 1 + idx
@@ -737,9 +1168,33 @@ def export_batch_comparison_report(filepath, timeframe_label, stats, cat_keys, c
                 c.fill = zebra_fill
             c.alignment = Alignment(horizontal='center' if c_idx not in (2, 3) else 'left', vertical='center')
 
-    for col in ws.columns:
-        max_len = max(len(str(cell.value or '')) for cell in col)
-        col_letter = col[0].column_letter
+    if stats:
+        try:
+            bc = BarChart()
+            bc.type = 'col'
+            bc.style = 10
+            bc.title = f"Batch Performance Comparison ({timeframe_label})"
+            bc.y_axis.title = "Score (%)"
+            bc.x_axis.title = "Batch / Class"
+            bc.legend = None
+            bc.width = 16
+            bc.height = 8
+            data_ref = Reference(ws, min_col=6, min_row=header_row, max_row=header_row + len(stats))
+            cat_ref = Reference(ws, min_col=2, min_row=header_row + 1, max_row=header_row + len(stats))
+            bc.add_data(data_ref, titles_from_data=True)
+            bc.set_categories(cat_ref)
+            ws.add_chart(bc, f'B{header_row + len(stats) + 3}')
+        except Exception as e:
+            log_error('export_batch_comparison_chart', e)
+
+    for col_idx in range(1, ws.max_column + 1):
+        col_letter = get_column_letter(col_idx)
+        max_len = 0
+        for row_idx in range(1, ws.max_row + 1):
+            cell_val = ws.cell(row_idx, col_idx).value
+            v_str = str(cell_val or '')
+            if not v_str.startswith('='):
+                max_len = max(max_len, len(v_str))
         ws.column_dimensions[col_letter].width = max(max_len + 4, 12)
 
     wb.save(filepath)
@@ -811,49 +1266,215 @@ def query_student_records(sid, filter_mode='all', **params):
     with conn() as c:
         return c.execute(sql, sql_params).fetchall()
 
+def parse_date_string(s):
+    if not s:
+        return None
+    s = str(s).strip()
+    m = re.search(r'(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})', s)
+    if m:
+        try:
+            return date(int(m.group(1)), int(m.group(2)), int(m.group(3))).isoformat()
+        except ValueError:
+            pass
+    m = re.search(r'(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})', s)
+    if m:
+        try:
+            return date(int(m.group(3)), int(m.group(2)), int(m.group(1))).isoformat()
+        except ValueError:
+            pass
+    return None
+
 def read_report(path):
     settings   = get_app_settings()
     categories = get_categories()
     cat_keys   = [c['key'] for c in categories]
+    cat_lookup = {}
+    for c in categories:
+        cat_lookup[c['key'].lower()] = c['key']
+        cat_lookup[c['label'].lower()] = c['key']
 
-    sheet_name = settings.get('sheet_name', 'یومیہ رپورٹ')
-    date_cell  = settings.get('date_cell', 'G1')
-    id_cols    = [x.strip() for x in settings.get('id_columns', 'B,F').split(',') if x.strip()]
-    name_cols  = [x.strip() for x in settings.get('name_columns', 'C,G').split(',') if x.strip()]
+    configured_sheet = settings.get('sheet_name', 'یومیہ رپورٹ').strip()
+    date_cell  = settings.get('date_cell', 'G1').strip().upper()
+    id_cols    = [x.strip().upper() for x in settings.get('id_columns', 'B,F').split(',') if x.strip()]
+    name_cols  = [x.strip().upper() for x in settings.get('name_columns', 'C,G').split(',') if x.strip()]
     col_pairs  = list(zip(id_cols, name_cols))
 
-    wb = load_workbook(path, data_only=True, read_only=True)
+    wb = load_workbook(path, data_only=True)
     try:
-        if sheet_name not in wb.sheetnames:
-            raise ValueError(f"Sheet '{sheet_name}' was not found.")
-        ws = wb[sheet_name]
-        raw = ws[date_cell].value
-        if isinstance(raw, (datetime, date)):
-            source_date = raw.date().isoformat() if isinstance(raw, datetime) else raw.isoformat()
+        # 1. Resolve Sheet Name (Exact -> Case/Partial -> Fallback to first sheet)
+        target_sheet_name = None
+        if configured_sheet in wb.sheetnames:
+            target_sheet_name = configured_sheet
         else:
-            source_date = norm(raw) or date.today().isoformat()
+            for s in wb.sheetnames:
+                if s.strip().lower() == configured_sheet.lower():
+                    target_sheet_name = s
+                    break
+            if not target_sheet_name:
+                for s in wb.sheetnames:
+                    s_lower = s.lower()
+                    if any(k in s_lower for k in ['report', 'یومیہ', 'حاضری', 'sheet', 'daily', 'attendance']):
+                        target_sheet_name = s
+                        break
+            if not target_sheet_name and wb.sheetnames:
+                target_sheet_name = wb.sheetnames[0]
+
+        if not target_sheet_name:
+            raise ValueError("The uploaded Excel workbook contains no readable sheets.")
+
+        ws = wb[target_sheet_name]
+
+        # 2. Extract Date (Configured cell -> First 6 rows scan -> Fallback to today)
+        source_date = None
+        try:
+            raw = ws[date_cell].value
+            if isinstance(raw, (datetime, date)):
+                source_date = raw.date().isoformat() if isinstance(raw, datetime) else raw.isoformat()
+            elif raw:
+                source_date = parse_date_string(raw)
+        except Exception:
+            pass
+
+        if not source_date:
+            for r in range(1, min(ws.max_row or 10, 7)):
+                for c in range(1, min(ws.max_column or 15, 12)):
+                    col_letter = get_column_letter(c)
+                    val = ws[f'{col_letter}{r}'].value
+                    if isinstance(val, (datetime, date)):
+                        source_date = val.date().isoformat() if isinstance(val, datetime) else val.isoformat()
+                        break
+                    elif val:
+                        parsed = parse_date_string(val)
+                        if parsed:
+                            source_date = parsed
+                            break
+                if source_date:
+                    break
+
+        if not source_date:
+            source_date = date.today().isoformat()
 
         found  = {}
         counts = {k: 0 for k in cat_keys}
-        for cat in categories:
-            cond = cat['key']
-            sr, er = cat['start_row'], cat['end_row']
-            if sr <= 0 or er <= 0:
-                continue
-            for r in range(sr, er + 1):
-                for id_col, name_col in col_pairs:
-                    sid  = norm(ws[f'{id_col}{r}'].value)
-                    name = norm(ws[f'{name_col}{r}'].value)
-                    if not sid:
-                        continue
+
+        # 3. Strategy 1: Tabular Detection (Check if row 1-10 has ID and Name headers)
+        id_aliases = {'id', 'student id', 'student_id', 'studentid', 'roll no', 'roll_no', 'roll', 'شناختی نمبر', 'طالب علم کا نمبر', 'نمبر شمار'}
+        name_aliases = {'name', 'student name', 'student_name', 'studentname', 'نام', 'طالب علم کا نام', 'طالب علم'}
+        cat_col_aliases = {'category', 'issue', 'status', 'شعبہ', 'کیفیت', 'حالت'}
+
+        header_row_idx = None
+        col_mapping = {}
+
+        max_scan_r = min(ws.max_row or 100, 10)
+        max_scan_c = min(ws.max_column or 25, 30)
+
+        for r in range(1, max_scan_r + 1):
+            row_vals = {}
+            has_id = False
+            has_name = False
+            for c in range(1, max_scan_c + 1):
+                val = norm(ws.cell(row=r, column=c).value)
+                if not val:
+                    continue
+                vl = val.lower()
+                if vl in id_aliases or any(a in vl for a in ['student id', 'student_id', 'شناختی']):
+                    row_vals[c] = 'id'
+                    has_id = True
+                elif vl in name_aliases or any(a in vl for a in ['student name', 'student_name', 'طالب علم']):
+                    row_vals[c] = 'name'
+                    has_name = True
+                elif vl in cat_col_aliases:
+                    row_vals[c] = 'status_col'
+                elif cat_lookup.get(vl):
+                    row_vals[c] = f'cat:{cat_lookup.get(vl)}'
+
+            if has_id and (has_name or len(row_vals) >= 2):
+                header_row_idx = r
+                col_mapping = row_vals
+                break
+
+        if header_row_idx and 'id' in col_mapping.values():
+            id_col = [k for k, v in col_mapping.items() if v == 'id'][0]
+            name_col = [k for k, v in col_mapping.items() if v == 'name']
+            name_col = name_col[0] if name_col else None
+            status_col = [k for k, v in col_mapping.items() if v == 'status_col']
+            status_col = status_col[0] if status_col else None
+            cat_cols = {k: v.split(':')[1] for k, v in col_mapping.items() if v.startswith('cat:')}
+
+            for r in range(header_row_idx + 1, (ws.max_row or 500) + 1):
+                sid = norm(ws.cell(row=r, column=id_col).value)
+                if not sid:
+                    continue
+                name = norm(ws.cell(row=r, column=name_col).value) if name_col else f'Student {sid}'
+                if not name:
+                    name = f'Student {sid}'
+
+                if sid not in found:
+                    found[sid] = {'student_id': sid, 'student_name': name, **{k: 0 for k in cat_keys}}
+
+                for c_idx, c_key in cat_cols.items():
+                    cell_v = ws.cell(row=r, column=c_idx).value
+                    if cell_v is not None and str(cell_v).strip() not in ('', '0', 'false', 'False', 'no', 'No', '-', 'N/A'):
+                        found[sid][c_key] = 1
+                        counts[c_key] += 1
+
+                if status_col:
+                    stat_v = norm(ws.cell(row=r, column=status_col).value)
+                    if stat_v:
+                        matched_key = cat_lookup.get(stat_v.lower())
+                        if matched_key:
+                            found[sid][matched_key] = 1
+                            counts[matched_key] += 1
+
+        # 4. Strategy 2: Traditional Configured Section/Row Range Blocks
+        if not found:
+            for cat in categories:
+                cond = cat['key']
+                sr, er = cat['start_row'], cat['end_row']
+                if sr <= 0 or er <= 0:
+                    continue
+                for r in range(sr, er + 1):
+                    for id_col, name_col in col_pairs:
+                        try:
+                            sid  = norm(ws[f'{id_col}{r}'].value)
+                            name = norm(ws[f'{name_col}{r}'].value)
+                        except Exception:
+                            continue
+                        if not sid:
+                            continue
+                        if sid not in found:
+                            found[sid] = {'student_id': sid, 'student_name': name,
+                                          **{k: 0 for k in cat_keys}}
+                        elif name and not found[sid]['student_name']:
+                            found[sid]['student_name'] = name
+                        if not found[sid][cond]:
+                            found[sid][cond] = 1
+                            counts[cond] += 1
+
+        # 5. Strategy 3: Simple 2-column fallback (Column A = ID, Column B = Name)
+        if not found:
+            for r in range(1, min(ws.max_row or 200, 300) + 1):
+                try:
+                    c1 = norm(ws.cell(row=r, column=1).value)
+                    c2 = norm(ws.cell(row=r, column=2).value)
+                except Exception:
+                    continue
+                if c1 and c2 and not any(a in c1.lower() for a in ['id', 'student', 'roll', 'نام', 'شمار']):
+                    sid = c1
+                    name = c2
                     if sid not in found:
-                        found[sid] = {'student_id': sid, 'student_name': name,
-                                      **{k: 0 for k in cat_keys}}
-                    elif name and not found[sid]['student_name']:
-                        found[sid]['student_name'] = name
-                    if not found[sid][cond]:
-                        found[sid][cond] = 1
-                        counts[cond] += 1
+                        found[sid] = {'student_id': sid, 'student_name': name, **{k: 0 for k in cat_keys}}
+                        if 'absent' in cat_keys:
+                            found[sid]['absent'] = 1
+                            counts['absent'] += 1
+
+        if not found:
+            raise ValueError(
+                f"No student records found in sheet '{target_sheet_name}'. "
+                f"Please ensure your Excel sheet has either student table headers ('Student ID', 'Student Name') "
+                f"or matches the configured row blocks in Settings."
+            )
+
         return source_date, list(found.values()), counts
     finally:
         wb.close()
@@ -883,32 +1504,144 @@ def save_records(log_date, recs):
                 (r['student_id'], r['student_name'], now))
 
 def export_student_report(sid, name, path, rows, filter_desc='All Records', batch_name=''):
+    rows = [dict(r) for r in rows]
     cat_keys = get_category_keys()
-    labels   = get_category_labels()
+    cat_labels = get_category_labels()
     wb = Workbook()
     ws = wb.active
     ws.title = 'Student Report'
 
-    header_font = Font(name='Segoe UI', size=11, bold=True, color='FFFFFF')
-    header_fill = PatternFill(start_color='2563EB', end_color='2563EB', fill_type='solid')
-    center_align = Alignment(horizontal='center', vertical='center')
+    thin_border = Border(
+        left=Side(style='thin', color='CBD5E1'),
+        right=Side(style='thin', color='CBD5E1'),
+        top=Side(style='thin', color='CBD5E1'),
+        bottom=Side(style='thin', color='CBD5E1')
+    )
+    header_fill = PatternFill(start_color='1E3A8A', end_color='1E3A8A', fill_type='solid')
+    header_font = Font(name='Segoe UI', size=10, bold=True, color='FFFFFF')
+    zebra_fill = PatternFill(start_color='F8FAFC', end_color='F8FAFC', fill_type='solid')
 
     app_st = get_app_settings()
     rep_title = app_st.get('app_name', 'Noor-ul-Hifz') or 'Noor-ul-Hifz'
-    ws.append([f'{rep_title} V4.2.2 — Student Performance Report'])
-    ws.append(['Student ID:', sid, 'Student Name:', name, 'Batch / Class:', batch_name or 'Unassigned'])
-    ws.append(['Filter Applied:', filter_desc, 'Exported On:', datetime.now().strftime('%Y-%m-%d %H:%M')])
-    ws.append([]) # blank row
 
-    headers = ['Date', 'Day', 'Student ID', 'Student Name'] + [labels[k] for k in cat_keys]
-    ws.append(headers)
-    header_row_idx = 5
+    # 1. Main Title Banner
+    ws.merge_cells('A1:K1')
+    ws['A1'] = f'{rep_title} V4.3 — Student Performance & Attendance Report'
+    ws['A1'].font = Font(name='Segoe UI', size=15, bold=True, color='1E3A8A')
+    ws['A1'].alignment = Alignment(vertical='center')
+    ws.row_dimensions[1].height = 28
 
-    for cell in ws[header_row_idx]:
+    # 2. Meta Info Bar
+    ws['A2'] = f'Student ID: {sid}   |   Name: {name}   |   Batch: {batch_name or "Unassigned"}   |   Filter: {filter_desc}   |   Exported: {datetime.now().strftime("%Y-%m-%d %H:%M")}'
+    ws['A2'].font = Font(name='Segoe UI', size=9, italic=True, color='475569')
+    ws.row_dimensions[2].height = 18
+
+    # 3. Compute Scores & Metrics
+    total_logs = len(rows)
+    cat_totals = {k: sum(r.get(k, 0) for r in rows) for k in cat_keys}
+    score_val, grade_lbl, badge_col = compute_performance_score(total_logs, cat_totals, cat_keys)
+    att_misses = cat_totals.get('absent', 0)
+    att_rate = round(max(0.0, (1.0 - (att_misses / max(1, total_logs)))) * 100.0, 1) if total_logs > 0 else 0.0
+
+    # 4. KPI Summary Cards (Row 4-5)
+    kpi_cards = [
+        ('TOTAL SESSIONS', f'{total_logs} Days'),
+        ('COMPOSITE SCORE', f'{score_val}%'),
+        ('PERFORMANCE GRADE', grade_lbl),
+        ('ATTENDANCE RATE', f'{att_rate}%'),
+    ]
+    for idx, (lbl, val) in enumerate(kpi_cards, start=1):
+        c_lbl = ws.cell(4, idx, lbl)
+        c_lbl.font = Font(name='Segoe UI', size=8, bold=True, color='64748B')
+        c_lbl.alignment = Alignment(horizontal='center', vertical='center')
+
+        c_val = ws.cell(5, idx, val)
+        c_val.font = Font(name='Segoe UI', size=11, bold=True, color='1E293B')
+        c_val.fill = PatternFill(start_color='F1F5F9', end_color='F1F5F9', fill_type='solid')
+        c_val.alignment = Alignment(horizontal='center', vertical='center')
+        c_val.border = thin_border
+    ws.row_dimensions[4].height = 14
+    ws.row_dimensions[5].height = 24
+
+    # 5. Category Summary Table (Row 7 to 7+num_cats)
+    ws.cell(7, 1, 'Category / Indicator').font = Font(name='Segoe UI', size=9, bold=True, color='FFFFFF')
+    ws.cell(7, 1).fill = PatternFill(start_color='2563EB', end_color='2563EB', fill_type='solid')
+    ws.cell(7, 1).alignment = Alignment(horizontal='left', vertical='center')
+
+    ws.cell(7, 2, 'Issues Recorded').font = Font(name='Segoe UI', size=9, bold=True, color='FFFFFF')
+    ws.cell(7, 2).fill = PatternFill(start_color='2563EB', end_color='2563EB', fill_type='solid')
+    ws.cell(7, 2).alignment = Alignment(horizontal='center', vertical='center')
+
+    ws.cell(7, 3, 'Adherence Rate').font = Font(name='Segoe UI', size=9, bold=True, color='FFFFFF')
+    ws.cell(7, 3).fill = PatternFill(start_color='2563EB', end_color='2563EB', fill_type='solid')
+    ws.cell(7, 3).alignment = Alignment(horizontal='center', vertical='center')
+    ws.row_dimensions[7].height = 20
+
+    sum_start_row = 8
+    for idx, k in enumerate(cat_keys, start=sum_start_row):
+        lbl = cat_labels.get(k, k.title())
+        misses = cat_totals.get(k, 0)
+        adherence = round(max(0.0, (1.0 - (misses / max(1, total_logs)))) * 100.0, 1) if total_logs > 0 else 100.0
+
+        c1 = ws.cell(idx, 1, lbl)
+        c1.font = Font(name='Segoe UI', size=9)
+        c1.border = thin_border
+
+        c2 = ws.cell(idx, 2, misses)
+        c2.font = Font(name='Segoe UI', size=9, bold=True)
+        c2.alignment = Alignment(horizontal='center', vertical='center')
+        c2.border = thin_border
+
+        c3 = ws.cell(idx, 3, f'{adherence}%')
+        c3.font = Font(name='Segoe UI', size=9)
+        c3.alignment = Alignment(horizontal='center', vertical='center')
+        c3.border = thin_border
+        ws.row_dimensions[idx].height = 18
+
+    sum_end_row = sum_start_row + len(cat_keys) - 1
+
+    # 6. Add Dynamic OpenPyXL BarChart
+    try:
+        bc = BarChart()
+        bc.type = 'col'
+        bc.style = 10
+        bc.title = 'Category Issues Breakdown'
+        bc.y_axis.title = 'Issues Count'
+        bc.x_axis.title = 'Category'
+        bc.legend = None
+        bc.width = 13.5
+        bc.height = 7.5
+        data_ref = Reference(ws, min_col=2, min_row=7, max_row=sum_end_row)
+        cat_ref = Reference(ws, min_col=1, min_row=sum_start_row, max_row=sum_end_row)
+        bc.add_data(data_ref, titles_from_data=True)
+        bc.set_categories(cat_ref)
+        ws.add_chart(bc, 'E4')
+
+        # 7. Add Dynamic OpenPyXL PieChart
+        pie = PieChart()
+        pie.title = 'Issues Distribution'
+        pie.width = 10.5
+        pie.height = 7.5
+        pie.add_data(data_ref, titles_from_data=True)
+        pie.set_categories(cat_ref)
+        ws.add_chart(pie, 'L4')
+    except Exception as e:
+        log_error('export_student_report_charts', e)
+
+    # 8. Detailed Daily Records Table (Starting around Row 18)
+    table_header_row = 18
+    headers = ['Date', 'Day of Week', 'Student ID', 'Student Name'] + [cat_labels[k] for k in cat_keys]
+    ws.row_dimensions[table_header_row].height = 24
+
+    for col_idx, h in enumerate(headers, start=1):
+        cell = ws.cell(table_header_row, col_idx, h)
         cell.font = header_font
         cell.fill = header_fill
-        cell.alignment = center_align
+        cell.alignment = Alignment(horizontal='center', vertical='center')
+        cell.border = thin_border
 
+    data_start_row = table_header_row + 1
+    curr_row = data_start_row
     for r in rows:
         try:
             d_obj = datetime.strptime(r['log_date'], '%Y-%m-%d')
@@ -916,31 +1649,827 @@ def export_student_report(sid, name, path, rows, filter_desc='All Records', batc
         except Exception:
             day_name = '—'
 
+        ws.row_dimensions[curr_row].height = 19
         row_vals = [
             r['log_date'],
             day_name,
             r['student_id'],
-            r['student_name'] or name
-        ] + [r[k] for k in cat_keys]
-        ws.append(row_vals)
+            r.get('student_name') or name
+        ] + [r.get(k, 0) for k in cat_keys]
 
-    ws.append([])
-    totals_row = ['TOTALS', f'{len(rows)} days', '', ''] + [sum(r[k] for r in rows) for k in cat_keys]
-    ws.append(totals_row)
+        for col_idx, v in enumerate(row_vals, start=1):
+            cell = ws.cell(curr_row, col_idx, v)
+            cell.font = Font(name='Segoe UI', size=9)
+            cell.border = thin_border
+            if curr_row % 2 == 0:
+                cell.fill = zebra_fill
+            if col_idx in (1, 2, 3) or col_idx >= 5:
+                cell.alignment = Alignment(horizontal='center', vertical='center')
+            else:
+                cell.alignment = Alignment(horizontal='left', vertical='center')
+        curr_row += 1
 
-    last_row = ws.max_row
-    for cell in ws[last_row]:
-        cell.font = Font(name='Segoe UI', size=10, bold=True)
+    # 9. Dynamic Totals Row with Formulas
+    data_end_row = max(data_start_row, curr_row - 1)
+    ws.row_dimensions[curr_row].height = 22
+    t_c1 = ws.cell(curr_row, 1, 'TOTALS')
+    t_c1.font = Font(name='Segoe UI', size=10, bold=True, color='1E293B')
+    t_c1.fill = PatternFill(start_color='E2E8F0', end_color='E2E8F0', fill_type='solid')
+    t_c1.alignment = Alignment(horizontal='center', vertical='center')
+    t_c1.border = thin_border
+
+    t_c2 = ws.cell(curr_row, 2, f'{total_logs} Days')
+    t_c2.font = Font(name='Segoe UI', size=10, bold=True)
+    t_c2.fill = PatternFill(start_color='E2E8F0', end_color='E2E8F0', fill_type='solid')
+    t_c2.alignment = Alignment(horizontal='center', vertical='center')
+    t_c2.border = thin_border
+
+    for col_idx in (3, 4):
+        c = ws.cell(curr_row, col_idx, '')
+        c.fill = PatternFill(start_color='E2E8F0', end_color='E2E8F0', fill_type='solid')
+        c.border = thin_border
+
+    for idx, k in enumerate(cat_keys, start=5):
+        col_letter = get_column_letter(idx)
+        if total_logs > 0:
+            formula = f'=SUM({col_letter}{data_start_row}:{col_letter}{data_end_row})'
+        else:
+            formula = 0
+        cell = ws.cell(curr_row, idx, formula)
+        cell.font = Font(name='Segoe UI', size=10, bold=True, color='1E293B')
         cell.fill = PatternFill(start_color='E2E8F0', end_color='E2E8F0', fill_type='solid')
-        cell.alignment = center_align
+        cell.alignment = Alignment(horizontal='center', vertical='center')
+        cell.border = thin_border
 
-    for col in ws.columns:
-        max_len = max(len(str(cell.value or '')) for cell in col)
-        col_letter = col[0].column_letter
+    # 10. Auto Column Dimensions
+    for col_idx in range(1, ws.max_column + 1):
+        col_letter = get_column_letter(col_idx)
+        max_len = 0
+        for row_idx in range(1, ws.max_row + 1):
+            cell_val = ws.cell(row_idx, col_idx).value
+            v_str = str(cell_val or '')
+            if not v_str.startswith('='):
+                max_len = max(max_len, len(v_str))
         ws.column_dimensions[col_letter].width = max(max_len + 3, 12)
 
-    ws.freeze_panes = f'A{header_row_idx + 1}'
+    ws.freeze_panes = f'A{table_header_row + 1}'
     wb.save(path)
+
+
+def export_student_report_pdf(sid, name, path, rows, filter_desc='All Records', batch_name=''):
+    """Generates official academic transcript in PDF format with academy branding and logo."""
+    if not REPORTLAB_AVAILABLE:
+        raise ImportError('ReportLab library is required for PDF export.')
+
+    rows = [dict(r) for r in rows]
+
+    doc = SimpleDocTemplate(
+        str(path),
+        pagesize=A4,
+        leftMargin=36,
+        rightMargin=36,
+        topMargin=36,
+        bottomMargin=44
+    )
+
+    styles = getSampleStyleSheet()
+    title_style = ParagraphStyle(
+        'DocTitle',
+        parent=styles['Normal'],
+        fontName='Helvetica-Bold',
+        fontSize=16,
+        leading=20,
+        textColor=colors.HexColor('#1E3A8A')
+    )
+    subtitle_style = ParagraphStyle(
+        'DocSubtitle',
+        parent=styles['Normal'],
+        fontName='Helvetica',
+        fontSize=9,
+        leading=13,
+        textColor=colors.HexColor('#64748B')
+    )
+    meta_style = ParagraphStyle(
+        'MetaStyle',
+        parent=styles['Normal'],
+        fontName='Helvetica',
+        fontSize=8,
+        leading=11,
+        textColor=colors.HexColor('#475569')
+    )
+
+    app_st = get_app_settings()
+    app_name = app_st.get('app_name', 'Noor-ul-Hifz') or 'Noor-ul-Hifz'
+    app_sub = app_st.get('app_subtitle', 'نور الحفظ') or 'نور الحفظ'
+
+    story = []
+
+    # 1. Header with Logo & Institute Name
+    logo_path = get_branding_logo_path()
+    logo_el = None
+    if logo_path and Path(logo_path).exists():
+        try:
+            logo_el = RLImage(logo_path, width=44, height=44)
+        except Exception:
+            logo_el = None
+
+    header_text = [
+        Paragraph(f'<b>{app_name}</b> — {app_sub}', title_style),
+        Paragraph('STUDENT PERFORMANCE & ATTENDANCE TRANSCRIPT', subtitle_style),
+        Paragraph(f'Report Filter: {filter_desc}   •   Generated: {datetime.now().strftime("%Y-%m-%d %H:%M")}', meta_style)
+    ]
+
+    if logo_el:
+        hdr_table = Table([[logo_el, header_text]], colWidths=[52, 470])
+        hdr_table.setStyle(TableStyle([
+            ('VALIGN', (0,0), (-1,-1), 'MIDDLE'),
+            ('LEFTPADDING', (1,0), (1,0), 8),
+            ('BOTTOMPADDING', (0,0), (-1,-1), 4),
+        ]))
+    else:
+        hdr_table = Table([[header_text]], colWidths=[522])
+        hdr_table.setStyle(TableStyle([('BOTTOMPADDING', (0,0), (-1,-1), 4)]))
+    story.append(hdr_table)
+    story.append(Spacer(1, 8))
+
+    story.append(HRFlowable(width='100%', thickness=2, color=colors.HexColor('#2563EB'), spaceAfter=10))
+
+    # 2. Student Profile & Composite Score Card
+    total_logs = len(rows)
+    cat_keys = get_category_keys()
+    cat_labels = get_category_labels()
+    cat_totals = {k: sum(r.get(k, 0) for r in rows) for k in cat_keys}
+    score_val, grade_lbl, badge_col = compute_performance_score(total_logs, cat_totals, cat_keys)
+    att_misses = cat_totals.get('absent', 0)
+    att_rate = round(max(0.0, (1.0 - (att_misses / max(1, total_logs)))) * 100.0, 1) if total_logs > 0 else 0.0
+
+    profile_data = [
+        [
+            Paragraph(f'<b>Student Name:</b> {name}', styles['Normal']),
+            Paragraph(f'<b>Student ID:</b> {sid}', styles['Normal']),
+            Paragraph(f'<b>Composite Score:</b> {score_val}%', styles['Normal'])
+        ],
+        [
+            Paragraph(f'<b>Batch / Class:</b> {batch_name or "Unassigned"}', styles['Normal']),
+            Paragraph(f'<b>Logged Sessions:</b> {total_logs} Days', styles['Normal']),
+            Paragraph(f'<b>Attendance Rate:</b> {att_rate}%', styles['Normal'])
+        ],
+        [
+            Paragraph(f'<b>Evaluation:</b> {grade_lbl}', styles['Normal']),
+            '', ''
+        ]
+    ]
+    p_table = Table(profile_data, colWidths=[180, 170, 172])
+    p_table.setStyle(TableStyle([
+        ('BACKGROUND', (0,0), (-1,-1), colors.HexColor('#F8FAFC')),
+        ('BOX', (0,0), (-1,-1), 0.75, colors.HexColor('#CBD5E1')),
+        ('INNERGRID', (0,0), (-1,-1), 0.5, colors.HexColor('#E2E8F0')),
+        ('TOPPADDING', (0,0), (-1,-1), 5),
+        ('BOTTOMPADDING', (0,0), (-1,-1), 5),
+        ('LEFTPADDING', (0,0), (-1,-1), 8),
+        ('RIGHTPADDING', (0,0), (-1,-1), 8),
+    ]))
+    story.append(p_table)
+    story.append(Spacer(1, 10))
+
+    # 3. Category Breakdown Table
+    story.append(Paragraph('<b>Summary Category Evaluation</b>', styles['Heading3']))
+    story.append(Spacer(1, 4))
+    cat_table_data = [['Category / Indicator', 'Issues Logged', 'Adherence Rate', 'Status Evaluation']]
+    for k in cat_keys:
+        lbl = cat_labels.get(k, k.title())
+        misses = cat_totals.get(k, 0)
+        adherence = round(max(0.0, (1.0 - (misses / max(1, total_logs)))) * 100.0, 1) if total_logs > 0 else 100.0
+        status_txt = 'Excellent' if misses == 0 else ('Good' if misses <= 2 else 'Needs Improvement')
+        cat_table_data.append([lbl, str(misses), f'{adherence}%', status_txt])
+
+    c_table = Table(cat_table_data, colWidths=[180, 100, 110, 132])
+    c_table.setStyle(TableStyle([
+        ('BACKGROUND', (0,0), (-1,0), colors.HexColor('#2563EB')),
+        ('TEXTCOLOR', (0,0), (-1,0), colors.whitesmoke),
+        ('FONTNAME', (0,0), (-1,0), 'Helvetica-Bold'),
+        ('FONTSIZE', (0,0), (-1,0), 8.5),
+        ('ALIGN', (0,0), (-1,-1), 'CENTER'),
+        ('ALIGN', (0,1), (0,-1), 'LEFT'),
+        ('TOPPADDING', (0,0), (-1,-1), 4),
+        ('BOTTOMPADDING', (0,0), (-1,-1), 4),
+        ('GRID', (0,0), (-1,-1), 0.5, colors.HexColor('#CBD5E1')),
+        ('ROWBACKGROUNDS', (0,1), (-1,-1), [colors.white, colors.HexColor('#F8FAFC')]),
+    ]))
+    story.append(c_table)
+    story.append(Spacer(1, 12))
+
+    # 4. Detailed Daily Records Table
+    story.append(Paragraph(f'<b>Detailed Daily Attendance & Recitation Records ({total_logs} Sessions)</b>', styles['Heading3']))
+    story.append(Spacer(1, 4))
+
+    records_header = ['Date', 'Day', 'Absent', 'Takheer', 'Sabaq', 'Sabaqi', 'Manzil']
+    records_data = [records_header]
+    for r in rows:
+        try:
+            d_obj = datetime.strptime(r['log_date'], '%Y-%m-%d')
+            day_name = d_obj.strftime('%a')
+        except Exception:
+            day_name = '—'
+        records_data.append([
+            r['log_date'],
+            day_name,
+            str(r.get('absent', 0)),
+            str(r.get('takheer', 0)),
+            str(r.get('sabaq', 0)),
+            str(r.get('sabaqi', 0)),
+            str(r.get('manzil', 0)),
+        ])
+
+    r_table = Table(records_data, colWidths=[90, 70, 72, 72, 72, 72, 74])
+    r_table.setStyle(TableStyle([
+        ('BACKGROUND', (0,0), (-1,0), colors.HexColor('#1E3A8A')),
+        ('TEXTCOLOR', (0,0), (-1,0), colors.whitesmoke),
+        ('FONTNAME', (0,0), (-1,0), 'Helvetica-Bold'),
+        ('FONTSIZE', (0,0), (-1,0), 8),
+        ('ALIGN', (0,0), (-1,-1), 'CENTER'),
+        ('TOPPADDING', (0,0), (-1,-1), 3),
+        ('BOTTOMPADDING', (0,0), (-1,-1), 3),
+        ('GRID', (0,0), (-1,-1), 0.5, colors.HexColor('#E2E8F0')),
+        ('ROWBACKGROUNDS', (0,1), (-1,-1), [colors.white, colors.HexColor('#F8FAFC')]),
+    ]))
+    story.append(r_table)
+    story.append(Spacer(1, 14))
+
+    # 5. Signatures Block
+    sig_data = [
+        ['', ''],
+        ['____________________________', '____________________________'],
+        ['Teacher / Ustad Signature', 'Principal / Nazim Signature']
+    ]
+    sig_table = Table(sig_data, colWidths=[260, 262])
+    sig_table.setStyle(TableStyle([
+        ('ALIGN', (0,0), (-1,-1), 'CENTER'),
+        ('FONTNAME', (0,1), (-1,-1), 'Helvetica'),
+        ('FONTSIZE', (0,2), (-1,2), 8),
+        ('TEXTCOLOR', (0,2), (-1,2), colors.HexColor('#64748B')),
+        ('BOTTOMPADDING', (0,0), (-1,-1), 2),
+    ]))
+    story.append(KeepTogether(sig_table))
+
+    doc.build(story, canvasmaker=NumberedCanvas)
+
+
+def _resolve_timeframe_sql(filter_mode='today', date_val=None, start_date=None, end_date=None, week=None, month=None, year=None):
+    """Shared helper to build SQL clauses, parameters, and human-readable label for date timeframes."""
+    today = date.today()
+    clauses = []
+    params = []
+    timeframe_label = 'Today'
+
+    if filter_mode == 'today':
+        target_date = today.isoformat()
+        clauses.append('dl.log_date = ?')
+        params.append(target_date)
+        timeframe_label = f'Today ({target_date})'
+
+    elif filter_mode == 'yesterday':
+        target_date = (today - timedelta(days=1)).isoformat()
+        clauses.append('dl.log_date = ?')
+        params.append(target_date)
+        timeframe_label = f'Yesterday ({target_date})'
+
+    elif filter_mode == 'tomorrow':
+        target_date = (today + timedelta(days=1)).isoformat()
+        clauses.append('dl.log_date = ?')
+        params.append(target_date)
+        timeframe_label = f'Tomorrow ({target_date})'
+
+    elif filter_mode == 'date':
+        target_date = date_val or today.isoformat()
+        clauses.append('dl.log_date = ?')
+        params.append(target_date)
+        timeframe_label = f'Date: {target_date}'
+
+    elif filter_mode == 'range':
+        s_date = start_date or today.isoformat()
+        e_date = end_date or today.isoformat()
+        clauses.append('dl.log_date BETWEEN ? AND ?')
+        params.extend([s_date, e_date])
+        timeframe_label = f'Duration: {s_date} to {e_date}'
+
+    elif filter_mode == 'week':
+        curr_yr = int(year or today.year)
+        if week:
+            wk = int(week)
+            clauses.append("strftime('%W', dl.log_date) = ? AND strftime('%Y', dl.log_date) = ?")
+            params.extend([f'{wk:02d}', str(curr_yr)])
+            timeframe_label = f'Week {wk}, {curr_yr}'
+        else:
+            s_date = today - timedelta(days=today.weekday())
+            e_date = s_date + timedelta(days=6)
+            clauses.append('dl.log_date BETWEEN ? AND ?')
+            params.extend([s_date.isoformat(), e_date.isoformat()])
+            timeframe_label = f'This Week ({s_date.isoformat()} to {e_date.isoformat()})'
+
+    elif filter_mode == 'month':
+        m_str = month or today.strftime('%Y-%m')
+        if len(m_str) == 2:
+            curr_yr = str(year or today.year)
+            m_str = f'{curr_yr}-{m_str}'
+        clauses.append("strftime('%Y-%m', dl.log_date) = ?")
+        params.append(m_str)
+        timeframe_label = f'Month: {m_str}'
+
+    elif filter_mode == 'year':
+        y_str = str(year or today.year)
+        clauses.append("strftime('%Y', dl.log_date) = ?")
+        params.append(y_str)
+        timeframe_label = f'Year: {y_str}'
+
+    elif filter_mode == 'all':
+        timeframe_label = 'All Recorded History'
+
+    return clauses, params, timeframe_label
+
+
+def get_batch_excel_matrix(batch_name='all', filter_mode='today', date_val=None, start_date=None, end_date=None, week=None, month=None, year=None):
+    """
+    Returns an Excel-ready matrix for an entire batch in its exact custom student arrangement order:
+    each student row includes student_id, student_name, age, sort_order, and category counts
+    for the requested timeframe (today, date, range, week, month, year, all).
+    """
+    cats = get_categories(active_only=True)
+    cat_keys = [c['key'] for c in cats]
+    cat_info = [{'key': c['key'], 'label': c['label']} for c in cats]
+
+    date_clauses, date_params, timeframe_label = _resolve_timeframe_sql(
+        filter_mode=filter_mode, date_val=date_val, start_date=start_date,
+        end_date=end_date, week=week, month=month, year=year
+    )
+
+    sums = ', '.join(f'COALESCE(SUM(dl."{k}"), 0) AS "{k}"' for k in cat_keys)
+    join_date_sql = (' AND ' + ' AND '.join(date_clauses)) if date_clauses else ''
+
+    where_batch = '1=1'
+    batch_params = []
+    if batch_name == 'unassigned':
+        where_batch = '(s.batch_name IS NULL OR TRIM(s.batch_name) = "")'
+    elif batch_name and batch_name != 'all':
+        where_batch = 'LOWER(COALESCE(s.batch_name, "")) = LOWER(?)'
+        batch_params.append(batch_name)
+
+    sql = f'''
+        SELECT
+            s.student_id,
+            s.student_name,
+            COALESCE(s.batch_name, "") as batch_name,
+            COALESCE(s.age, "") as age,
+            COALESCE(s.sort_order, 0) as sort_order,
+            COUNT(dl.log_date) as session_count,
+            {sums}
+        FROM students s
+        LEFT JOIN daily_logs dl ON dl.student_id = s.student_id {join_date_sql}
+        WHERE {where_batch}
+        GROUP BY s.student_id, s.student_name, s.batch_name, s.age, s.sort_order
+        ORDER BY
+            CASE WHEN COALESCE(s.sort_order, 0) > 0 THEN 0 ELSE 1 END ASC,
+            COALESCE(s.sort_order, 0) ASC,
+            CASE WHEN s.student_id GLOB '[0-9]*' THEN CAST(s.student_id AS INTEGER) ELSE 999999999 END ASC,
+            s.student_id ASC
+    '''
+
+    with conn() as c:
+        raw_rows = c.execute(sql, date_params + batch_params).fetchall()
+
+    students = []
+    for r in raw_rows:
+        rd = dict(r)
+        counts = {k: int(rd.get(k, 0) or 0) for k in cat_keys}
+        students.append({
+            'student_id': rd['student_id'],
+            'student_name': rd['student_name'],
+            'batch_name': rd['batch_name'] or 'Unassigned',
+            'age': rd['age'] or '',
+            'sort_order': rd['sort_order'],
+            'session_count': rd['session_count'],
+            'counts': counts,
+            'total_issues': sum(counts.values())
+        })
+
+    return {
+        'batch': batch_name,
+        'timeframe_label': timeframe_label,
+        'filter_mode': filter_mode,
+        'categories': cat_info,
+        'students': students,
+        'total_students': len(students)
+    }
+
+
+def get_category_students(category_key='absent', filter_mode='today', date_val=None, start_date=None, end_date=None, week=None, month=None, year=None, batch_filter='all', min_val=1):
+    """
+    Collects multiple students flagged for a specific category across:
+    - today, yesterday, tomorrow, specific date, date range / custom duration, week, month, year, all.
+    Also returns easy-to-copy comma-separated and newline-separated IDs.
+    """
+    cat_keys = get_category_keys()
+    if category_key not in cat_keys:
+        category_key = 'absent' if 'absent' in cat_keys else (cat_keys[0] if cat_keys else 'absent')
+
+    cat_labels = get_category_labels()
+    category_label = cat_labels.get(category_key, category_key.title())
+
+    date_clauses, date_params, timeframe_label = _resolve_timeframe_sql(
+        filter_mode=filter_mode, date_val=date_val, start_date=start_date,
+        end_date=end_date, week=week, month=month, year=year
+    )
+
+    where_clauses = [f'dl."{category_key}" >= ?'] + date_clauses
+    params = [min_val] + date_params
+
+    if batch_filter and batch_filter != 'all':
+        if batch_filter.lower() == 'unassigned':
+            where_clauses.append('(s.batch_name IS NULL OR s.batch_name = "" OR s.batch_name = "Unassigned")')
+        else:
+            where_clauses.append('LOWER(COALESCE(s.batch_name, "")) = LOWER(?)')
+            params.append(batch_filter)
+
+    where_sql = ' AND '.join(where_clauses)
+    if where_sql:
+        where_sql = 'WHERE ' + where_sql
+
+    sql = f'''
+        SELECT 
+            dl.student_id,
+            COALESCE(NULLIF(s.student_name, ''), NULLIF(dl.student_name, ''), 'Unknown') as student_name,
+            COALESCE(NULLIF(s.batch_name, ''), 'Unassigned') as batch_name,
+            SUM(dl."{category_key}") as category_count,
+            COUNT(dl.log_date) as session_count,
+            GROUP_CONCAT(DISTINCT dl.log_date) as flagged_dates,
+            MAX(dl.log_date) as latest_date
+        FROM daily_logs dl
+        LEFT JOIN students s ON s.student_id = dl.student_id
+        {where_sql}
+        GROUP BY dl.student_id
+        ORDER BY category_count DESC, dl.student_id ASC
+    '''
+
+    with conn() as c:
+        raw_rows = c.execute(sql, params).fetchall()
+
+    rows = []
+    for r in raw_rows:
+        rd = dict(r)
+        fd = rd.get('flagged_dates') or ''
+        dates_list = [d.strip() for d in fd.split(',') if d.strip()]
+        rd['dates_list'] = sorted(dates_list, reverse=True)
+        rows.append(rd)
+
+    ids_list = [r['student_id'] for r in rows]
+    ids_comma = ', '.join(ids_list)
+    ids_newline = '\n'.join(ids_list)
+
+    return {
+        'category_key': category_key,
+        'category_label': category_label,
+        'timeframe_label': timeframe_label,
+        'filter_mode': filter_mode,
+        'batch_filter': batch_filter,
+        'students': rows,
+        'total_students': len(rows),
+        'total_occurrences': sum(r['category_count'] for r in rows),
+        'ids_list': ids_list,
+        'ids_comma': ids_comma,
+        'ids_newline': ids_newline
+    }
+
+
+def export_category_students_report(filepath, category_key, category_label, timeframe_label, records, batch_filter='all'):
+    """Generates dynamic Excel spreadsheet with native OpenPyXL BarChart for category collection."""
+    wb = Workbook()
+    ws = wb.active
+    ws.title = f'{category_key.title()} Roster'
+
+    thin_border = Border(
+        left=Side(style='thin', color='CBD5E1'),
+        right=Side(style='thin', color='CBD5E1'),
+        top=Side(style='thin', color='CBD5E1'),
+        bottom=Side(style='thin', color='CBD5E1')
+    )
+    header_fill = PatternFill(start_color='1E3A8A', end_color='1E3A8A', fill_type='solid')
+    header_font = Font(name='Segoe UI', size=10, bold=True, color='FFFFFF')
+    zebra_fill = PatternFill(start_color='F8FAFC', end_color='F8FAFC', fill_type='solid')
+
+    app_st = get_app_settings()
+    app_title = app_st.get('app_name', 'Noor-ul-Hifz') or 'Noor-ul-Hifz'
+
+    # Title Banner
+    ws.merge_cells('A1:G1')
+    ws['A1'] = f'{app_title} V4.3 — Category Roster: {category_label}'
+    ws['A1'].font = Font(name='Segoe UI', size=15, bold=True, color='1E3A8A')
+    ws['A1'].alignment = Alignment(vertical='center')
+    ws.row_dimensions[1].height = 28
+
+    ws['A2'] = f'Duration / Timeframe: {timeframe_label}   |   Batch Filter: {batch_filter}   |   Exported: {datetime.now().strftime("%Y-%m-%d %H:%M")}'
+    ws['A2'].font = Font(name='Segoe UI', size=9, italic=True, color='475569')
+    ws.row_dimensions[2].height = 18
+
+    # KPI summary cards in A4:D5
+    total_students = len(records)
+    total_occurrences = sum(r.get('category_count', 0) for r in records)
+    kpi_cards = [
+        ('TOTAL FLAGGED STUDENTS', f'{total_students} Students'),
+        ('TOTAL OCCURRENCES', f'{total_occurrences} Flags'),
+        ('TARGET CATEGORY', category_label),
+        ('BATCH FILTER', batch_filter if batch_filter != "all" else "All Batches"),
+    ]
+    for idx, (lbl, val) in enumerate(kpi_cards, start=1):
+        c_lbl = ws.cell(4, idx, lbl)
+        c_lbl.font = Font(name='Segoe UI', size=8, bold=True, color='64748B')
+        c_lbl.alignment = Alignment(horizontal='center', vertical='center')
+
+        c_val = ws.cell(5, idx, val)
+        c_val.font = Font(name='Segoe UI', size=11, bold=True, color='1E293B')
+        c_val.fill = PatternFill(start_color='F1F5F9', end_color='F1F5F9', fill_type='solid')
+        c_val.alignment = Alignment(horizontal='center', vertical='center')
+        c_val.border = thin_border
+    ws.row_dimensions[4].height = 14
+    ws.row_dimensions[5].height = 24
+
+    # Summary table for top students to feed BarChart
+    ws.cell(7, 1, 'Student ID & Name').font = Font(name='Segoe UI', size=9, bold=True, color='FFFFFF')
+    ws.cell(7, 1).fill = PatternFill(start_color='2563EB', end_color='2563EB', fill_type='solid')
+    ws.cell(7, 2, 'Flags').font = Font(name='Segoe UI', size=9, bold=True, color='FFFFFF')
+    ws.cell(7, 2).fill = PatternFill(start_color='2563EB', end_color='2563EB', fill_type='solid')
+    ws.cell(7, 2).alignment = Alignment(horizontal='center')
+    ws.row_dimensions[7].height = 18
+
+    chart_limit = min(8, len(records))
+    for idx in range(chart_limit):
+        r_rec = records[idx]
+        r_row = 8 + idx
+        ws.cell(r_row, 1, f"{r_rec['student_id']} - {r_rec['student_name']}").font = Font(name='Segoe UI', size=8)
+        ws.cell(r_row, 1).border = thin_border
+        c_f = ws.cell(r_row, 2, r_rec.get('category_count', 0))
+        c_f.font = Font(name='Segoe UI', size=9, bold=True)
+        c_f.alignment = Alignment(horizontal='center')
+        c_f.border = thin_border
+        ws.row_dimensions[r_row].height = 16
+
+    chart_end_row = 7 + max(1, chart_limit)
+
+    # Dynamic Bar Chart
+    if records:
+        try:
+            bc = BarChart()
+            bc.type = 'col'
+            bc.style = 10
+            bc.title = f'Top Students by {category_label}'
+            bc.y_axis.title = 'Occurrences'
+            bc.x_axis.title = 'Student'
+            bc.legend = None
+            bc.width = 15
+            bc.height = 7.5
+            data_ref = Reference(ws, min_col=2, min_row=7, max_row=chart_end_row)
+            cat_ref = Reference(ws, min_col=1, min_row=8, max_row=chart_end_row)
+            bc.add_data(data_ref, titles_from_data=True)
+            bc.set_categories(cat_ref)
+            ws.add_chart(bc, 'D7')
+        except Exception as e:
+            log_error('export_category_report_chart', e)
+
+    # Table of full records starting at row 18
+    table_header_row = 18
+    headers = ['#', 'Student ID', 'Student Name', 'Batch / Class', 'Flag Count', 'Dates Flagged']
+    ws.row_dimensions[table_header_row].height = 24
+
+    for col_idx, h in enumerate(headers, start=1):
+        cell = ws.cell(table_header_row, col_idx, h)
+        cell.font = header_font
+        cell.fill = header_fill
+        cell.alignment = Alignment(horizontal='center', vertical='center')
+        cell.border = thin_border
+
+    data_start = table_header_row + 1
+    curr_row = data_start
+    for idx, r in enumerate(records, start=1):
+        ws.row_dimensions[curr_row].height = 19
+        ws.cell(curr_row, 1, idx).alignment = Alignment(horizontal='center', vertical='center')
+        ws.cell(curr_row, 2, r['student_id']).alignment = Alignment(horizontal='center', vertical='center')
+        ws.cell(curr_row, 3, r['student_name'])
+        ws.cell(curr_row, 4, r.get('batch_name') or 'Unassigned').alignment = Alignment(horizontal='center', vertical='center')
+        c_cnt = ws.cell(curr_row, 5, r.get('category_count', 0))
+        c_cnt.alignment = Alignment(horizontal='center', vertical='center')
+        c_cnt.font = Font(name='Segoe UI', size=9, bold=True)
+        dates_str = ', '.join(r.get('dates_list', [])) if r.get('dates_list') else r.get('flagged_dates', '')
+        ws.cell(curr_row, 6, dates_str)
+
+        for c_idx in range(1, 7):
+            cell = ws.cell(curr_row, c_idx)
+            cell.font = Font(name='Segoe UI', size=9)
+            cell.border = thin_border
+            if curr_row % 2 == 0:
+                cell.fill = zebra_fill
+        curr_row += 1
+
+    # Totals Row
+    data_end = max(data_start, curr_row - 1)
+    ws.row_dimensions[curr_row].height = 22
+    ws.cell(curr_row, 1, 'TOTALS').font = Font(name='Segoe UI', size=10, bold=True)
+    ws.cell(curr_row, 1).fill = PatternFill(start_color='E2E8F0', end_color='E2E8F0', fill_type='solid')
+    ws.cell(curr_row, 1).border = thin_border
+    ws.cell(curr_row, 1).alignment = Alignment(horizontal='center', vertical='center')
+
+    ws.cell(curr_row, 2, f'{total_students} Students').font = Font(name='Segoe UI', size=10, bold=True)
+    ws.cell(curr_row, 2).fill = PatternFill(start_color='E2E8F0', end_color='E2E8F0', fill_type='solid')
+    ws.cell(curr_row, 2).border = thin_border
+    ws.cell(curr_row, 2).alignment = Alignment(horizontal='center', vertical='center')
+
+    for c_idx in (3, 4, 6):
+        c = ws.cell(curr_row, c_idx, '')
+        c.fill = PatternFill(start_color='E2E8F0', end_color='E2E8F0', fill_type='solid')
+        c.border = thin_border
+
+    tot_formula = f'=SUM(E{data_start}:E{data_end})' if total_students > 0 else 0
+    c_tot = ws.cell(curr_row, 5, tot_formula)
+    c_tot.font = Font(name='Segoe UI', size=10, bold=True)
+    c_tot.fill = PatternFill(start_color='E2E8F0', end_color='E2E8F0', fill_type='solid')
+    c_tot.border = thin_border
+    c_tot.alignment = Alignment(horizontal='center', vertical='center')
+
+    for col_idx in range(1, ws.max_column + 1):
+        col_letter = get_column_letter(col_idx)
+        max_len = 0
+        for row_idx in range(1, ws.max_row + 1):
+            cell_val = ws.cell(row_idx, col_idx).value
+            v_str = str(cell_val or '')
+            if not v_str.startswith('='):
+                max_len = max(max_len, len(v_str))
+        ws.column_dimensions[col_letter].width = max(max_len + 3, 12)
+
+    ws.freeze_panes = f'A{table_header_row + 1}'
+    wb.save(filepath)
+
+
+def export_category_students_pdf(filepath, category_key, category_label, timeframe_label, records, batch_filter='all'):
+    """Generates official category roster in PDF format with logo, branding, and copyable student IDs."""
+    if not REPORTLAB_AVAILABLE:
+        raise ImportError('ReportLab library is required for PDF export.')
+
+    doc = SimpleDocTemplate(
+        str(filepath),
+        pagesize=A4,
+        leftMargin=36,
+        rightMargin=36,
+        topMargin=36,
+        bottomMargin=44
+    )
+
+    styles = getSampleStyleSheet()
+    title_style = ParagraphStyle(
+        'CatDocTitle',
+        parent=styles['Normal'],
+        fontName='Helvetica-Bold',
+        fontSize=15,
+        leading=19,
+        textColor=colors.HexColor('#1E3A8A')
+    )
+    subtitle_style = ParagraphStyle(
+        'CatDocSubtitle',
+        parent=styles['Normal'],
+        fontName='Helvetica-Bold',
+        fontSize=10,
+        leading=14,
+        textColor=colors.HexColor('#DC2626') if 'absent' in category_key.lower() else colors.HexColor('#2563EB')
+    )
+    meta_style = ParagraphStyle(
+        'CatMetaStyle',
+        parent=styles['Normal'],
+        fontName='Helvetica',
+        fontSize=8,
+        leading=11,
+        textColor=colors.HexColor('#475569')
+    )
+
+    app_st = get_app_settings()
+    app_name = app_st.get('app_name', 'Noor-ul-Hifz') or 'Noor-ul-Hifz'
+    app_sub = app_st.get('app_subtitle', 'نور الحفظ') or 'نور الحفظ'
+
+    story = []
+
+    # 1. Header with Logo & Institute Name
+    logo_path = get_branding_logo_path()
+    logo_el = None
+    if logo_path and Path(logo_path).exists():
+        try:
+            logo_el = RLImage(logo_path, width=44, height=44)
+        except Exception:
+            logo_el = None
+
+    header_text = [
+        Paragraph(f'<b>{app_name}</b> — {app_sub}', title_style),
+        Paragraph(f'OFFICIAL CATEGORY ROSTER: {category_label.upper()}', subtitle_style),
+        Paragraph(f'Duration: {timeframe_label}   •   Batch: {batch_filter}   •   Exported: {datetime.now().strftime("%Y-%m-%d %H:%M")}', meta_style)
+    ]
+
+    if logo_el:
+        hdr_table = Table([[logo_el, header_text]], colWidths=[52, 470])
+        hdr_table.setStyle(TableStyle([
+            ('VALIGN', (0,0), (-1,-1), 'MIDDLE'),
+            ('LEFTPADDING', (1,0), (1,0), 8),
+            ('BOTTOMPADDING', (0,0), (-1,-1), 4),
+        ]))
+    else:
+        hdr_table = Table([[header_text]], colWidths=[522])
+        hdr_table.setStyle(TableStyle([('BOTTOMPADDING', (0,0), (-1,-1), 4)]))
+    story.append(hdr_table)
+    story.append(Spacer(1, 8))
+
+    story.append(HRFlowable(width='100%', thickness=2, color=colors.HexColor('#2563EB'), spaceAfter=10))
+
+    # 2. KPI Summary Box
+    total_students = len(records)
+    total_occurrences = sum(r.get('category_count', 0) for r in records)
+    ids_list = [r['student_id'] for r in records]
+    ids_comma = ', '.join(ids_list)
+
+    kpi_data = [
+        [
+            Paragraph(f'<b>Target Category:</b> {category_label}', styles['Normal']),
+            Paragraph(f'<b>Total Flagged Students:</b> {total_students}', styles['Normal']),
+            Paragraph(f'<b>Total Recorded Issues:</b> {total_occurrences}', styles['Normal'])
+        ],
+        [
+            Paragraph(f'<b>Timeframe / Duration:</b> {timeframe_label}', styles['Normal']),
+            Paragraph(f'<b>Class / Batch:</b> {batch_filter}', styles['Normal']),
+            ''
+        ],
+        [
+            Paragraph(f'<b>Student ID Quick Reference:</b> <font color="#2563EB"><b>{ids_comma or "None"}</b></font>', styles['Normal']),
+            '', ''
+        ]
+    ]
+    k_table = Table(kpi_data, colWidths=[180, 170, 172])
+    k_table.setStyle(TableStyle([
+        ('SPAN', (0,2), (2,2)),
+        ('BACKGROUND', (0,0), (-1,-1), colors.HexColor('#F8FAFC')),
+        ('BOX', (0,0), (-1,-1), 0.75, colors.HexColor('#CBD5E1')),
+        ('INNERGRID', (0,0), (-1,-1), 0.5, colors.HexColor('#E2E8F0')),
+        ('TOPPADDING', (0,0), (-1,-1), 5),
+        ('BOTTOMPADDING', (0,0), (-1,-1), 5),
+        ('LEFTPADDING', (0,0), (-1,-1), 8),
+        ('RIGHTPADDING', (0,0), (-1,-1), 8),
+    ]))
+    story.append(k_table)
+    story.append(Spacer(1, 12))
+
+    # 3. Roster Table
+    story.append(Paragraph(f'<b>Collected Students Roster ({total_students} Found)</b>', styles['Heading3']))
+    story.append(Spacer(1, 4))
+
+    roster_header = ['#', 'Student ID', 'Student Name', 'Batch / Class', 'Flags', 'Dates Flagged']
+    roster_data = [roster_header]
+    for idx, r in enumerate(records, start=1):
+        dates_str = ', '.join(r.get('dates_list', [])) if r.get('dates_list') else r.get('flagged_dates', '')
+        roster_data.append([
+            str(idx),
+            r['student_id'],
+            r['student_name'],
+            r.get('batch_name') or 'Unassigned',
+            str(r.get('category_count', 0)),
+            dates_str
+        ])
+
+    rost_table = Table(roster_data, colWidths=[30, 75, 150, 110, 50, 107])
+    rost_table.setStyle(TableStyle([
+        ('BACKGROUND', (0,0), (-1,0), colors.HexColor('#1E3A8A')),
+        ('TEXTCOLOR', (0,0), (-1,0), colors.whitesmoke),
+        ('FONTNAME', (0,0), (-1,0), 'Helvetica-Bold'),
+        ('FONTSIZE', (0,0), (-1,0), 8),
+        ('ALIGN', (0,0), (-1,-1), 'CENTER'),
+        ('ALIGN', (2,1), (2,-1), 'LEFT'),
+        ('ALIGN', (5,1), (5,-1), 'LEFT'),
+        ('TOPPADDING', (0,0), (-1,-1), 4),
+        ('BOTTOMPADDING', (0,0), (-1,-1), 4),
+        ('GRID', (0,0), (-1,-1), 0.5, colors.HexColor('#CBD5E1')),
+        ('ROWBACKGROUNDS', (0,1), (-1,-1), [colors.white, colors.HexColor('#F8FAFC')]),
+    ]))
+    story.append(rost_table)
+    story.append(Spacer(1, 16))
+
+    # 4. Signatures
+    sig_data = [
+        ['', ''],
+        ['____________________________', '____________________________'],
+        ['Teacher / Ustad Signature', 'Principal / Nazim Signature']
+    ]
+    sig_table = Table(sig_data, colWidths=[260, 262])
+    sig_table.setStyle(TableStyle([
+        ('ALIGN', (0,0), (-1,-1), 'CENTER'),
+        ('FONTNAME', (0,1), (-1,-1), 'Helvetica'),
+        ('FONTSIZE', (0,2), (-1,2), 8),
+        ('TEXTCOLOR', (0,2), (-1,2), colors.HexColor('#64748B')),
+        ('BOTTOMPADDING', (0,0), (-1,-1), 2),
+    ]))
+    story.append(KeepTogether(sig_table))
+
+    doc.build(story, canvasmaker=NumberedCanvas)
 
 def totals():
     cat_keys = get_category_keys()
@@ -992,7 +2521,7 @@ class App(tk.Tk):
 
         self.font_scale = FONT_SCALES[self.font_scale_key]
         self.theme = get_theme_palette(self.theme_mode, self.accent_color)
-        self.title(f'{self.app_name} V4.2.2 — {self.app_subtitle}')
+        self.title(f'{self.app_name} V4.3 — {self.app_subtitle}')
         self.geometry('1340x820')
         self.minsize(1140, 720)
         self.update_window_icon()
@@ -1165,7 +2694,7 @@ class App(tk.Tk):
         badge_box.pack(anchor='w', pady=(1, 0))
         self.sidebar_sub_label = tk.Label(badge_box, text=self.app_subtitle, bg=th['sidebar'], fg=th['muted'], font=('Segoe UI', 9))
         self.sidebar_sub_label.pack(side='left')
-        v_pill = tk.Label(badge_box, text='V4.2.2', bg=th['accent_soft'], fg=th['accent'], font=('Segoe UI', 7, 'bold'), padx=5, pady=0)
+        v_pill = tk.Label(badge_box, text='V4.3', bg=th['accent_soft'], fg=th['accent'], font=('Segoe UI', 7, 'bold'), padx=5, pady=0)
         v_pill.pack(side='left', padx=(6, 0))
 
         tk.Label(self.sidebar, text='WORKSPACE', bg=th['sidebar'], fg=th['muted'], font=('Segoe UI', 8, 'bold')).pack(anchor='w', padx=22, pady=(0, 8))
@@ -1193,7 +2722,7 @@ class App(tk.Tk):
 
         # Quick Info
         tk.Label(self.sidebar, text='SYSTEM STATUS', bg=th['sidebar'], fg=th['muted'], font=('Segoe UI', 8, 'bold')).pack(anchor='w', padx=22)
-        tk.Label(self.sidebar, text='V4.2.2 Ultra-Fast Engine', bg=th['sidebar'], fg=th['text'], font=('Segoe UI', 9, 'bold')).pack(anchor='w', padx=22, pady=(6, 2))
+        tk.Label(self.sidebar, text='V4.3 Ultra-Fast Engine', bg=th['sidebar'], fg=th['text'], font=('Segoe UI', 9, 'bold')).pack(anchor='w', padx=22, pady=(6, 2))
         tk.Label(self.sidebar, text='SQLite WAL · Local & Private', bg=th['sidebar'], fg=th['muted'], font=('Segoe UI', 8)).pack(anchor='w', padx=22)
 
         # Bottom actions
@@ -1229,7 +2758,7 @@ class App(tk.Tk):
 
         hright = tk.Frame(self.header, bg=th['surface'])
         hright.pack(side='right', padx=26)
-        tk.Label(hright, text=f'{self.app_subtitle} V4.2.2', bg=th['surface'], fg=th['muted'], font=('Segoe UI', 8, 'bold')).pack(side='right')
+        tk.Label(hright, text=f'{self.app_subtitle} V4.3', bg=th['surface'], fg=th['muted'], font=('Segoe UI', 8, 'bold')).pack(side='right')
 
         # Main Page Container
         self.page = tk.Frame(self.content, bg=th['bg'])
@@ -1286,7 +2815,7 @@ class App(tk.Tk):
             self.app_icon_image_path = icon_image_path
             save_app_setting('app_icon_image_path', self.app_icon_image_path)
 
-        self.title(f'{self.app_name} V4.2.2 — {self.app_subtitle}')
+        self.title(f'{self.app_name} V4.3 — {self.app_subtitle}')
         self.update_window_icon()
         for w in self.winfo_children():
             w.destroy()
@@ -1317,7 +2846,7 @@ class App(tk.Tk):
             'batches':   ('Batches & Study Classes', 'Class rosters, student enrolment, and multi-period comparative analytics.'),
             'import':    ('Import Daily Report', 'Select, review and import the formatted Excel report.'),
             'manual':    ('Manual Daily Entry', 'Record a student directly without Excel into the local database.'),
-            'report':    ('Collect Student Report', 'Find a student with V4.2.2 multi-faceted date/week/month/year filters and visual progress metrics.'),
+            'report':    ('Collect Student Report', 'Find a student with V4.3 multi-faceted date/week/month/year filters and visual progress metrics.'),
             'all':       ('All Students Directory', 'Cumulative totals and roster for every student stored locally.'),
             'settings':  ('App Settings & Customisation', 'Configure branding, logo icon, themes, accent palettes, font scale, categories, and import cells.'),
         }
@@ -1472,10 +3001,10 @@ class App(tk.Tk):
             tk.Label(quick, text=desc, bg=self.theme['surface'], fg=self.theme['muted'],
                      font=('Segoe UI', 8)).pack(anchor='w', padx=32, pady=(0, 4))
 
-        tk.Label(quick, text=f'{len(cat_keys)} Active Categories · V4.2.2 Speed',
+        tk.Label(quick, text=f'{len(cat_keys)} Active Categories · V4.3 Speed',
                  bg=self.theme['surface'], fg=self.theme['muted'], font=('Segoe UI', 8)).pack(anchor='w', padx=20, pady=(14, 18))
 
-    # ── Page: Batches & Study Classes (V4.2.2 With Progress & Comparative Analytics) ──
+    # ── Page: Batches & Study Classes (V4.3 With Progress & Comparative Analytics) ──
 
     def build_batches(self):
         wrap = tk.Frame(self.page, bg=self.theme['bg'])
@@ -2322,7 +3851,7 @@ class App(tk.Tk):
         cat_keys   = list(cat_labels.keys())
 
         w = tk.Toplevel(self)
-        w.title(f'{self.app_name} V4.2.2 — Review Import')
+        w.title(f'{self.app_name} V4.3 — Review Import')
         w.geometry('780x640')
         w.minsize(700, 580)
         w.configure(bg=self.theme['bg'])
@@ -2572,6 +4101,7 @@ class App(tk.Tk):
         self.report_student_combo.pack(side='left', padx=(0, 12))
 
         ttk.Button(row1, text='📊 Export to Excel', command=self.export_current_report).pack(side='right')
+        ttk.Button(row1, text='📄 Export PDF', command=self.export_current_report_pdf).pack(side='right', padx=(0, 6))
 
         def on_batch_selected(e=None):
             b_sel = self.report_batch_filter_var.get()
@@ -3024,6 +4554,33 @@ class App(tk.Tk):
                 log_error('export_current_report', e)
                 messagebox.showerror('Export failed', str(e), parent=self)
 
+    def export_current_report_pdf(self):
+        if not self.current:
+            messagebox.showinfo('Report', 'Find a student first.', parent=self)
+            return
+
+        sid, name = self.current
+        rows = self.filter_records if self.filter_records else self.all_student_records
+        if not rows:
+            messagebox.showinfo('Report', 'No records to export.', parent=self)
+            return
+
+        mode = self.filter_type_var.get()
+        p = filedialog.asksaveasfilename(
+            defaultextension='.pdf',
+            initialfile=f'student_{sid}_report_{mode.replace(" ", "_")}.pdf',
+            filetypes=[('PDF files', '*.pdf')],
+            parent=self
+        )
+        if p:
+            try:
+                export_student_report_pdf(sid, name, p, rows, filter_desc=mode,
+                                          batch_name=getattr(self, 'current_student_batch', ''))
+                messagebox.showinfo('Exported', f'Student PDF report successfully saved to:\n{p}', parent=self)
+            except Exception as e:
+                log_error('export_current_report_pdf', e)
+                messagebox.showerror('Export failed', str(e), parent=self)
+
     def delete_selected_record(self):
         if not self.current:
             messagebox.showinfo('Report', 'Find a student first.', parent=self)
@@ -3218,7 +4775,7 @@ class App(tk.Tk):
         bf = getattr(self, 'all_batch_filter_var', None)
         b_label = bf.get() if bf else 'All Batches'
 
-        path = filedialog.asksaveasfilename(defaultextension='.xlsx', initialfile=f'all_students_{b_label.lower().replace(" ", "_")}_totals_v4.2.2.xlsx', filetypes=[('Excel files', '*.xlsx')])
+        path = filedialog.asksaveasfilename(defaultextension='.xlsx', initialfile=f'all_students_{b_label.lower().replace(" ", "_")}_totals_v4.3.xlsx', filetypes=[('Excel files', '*.xlsx')])
         if not path:
             return
 
@@ -3229,7 +4786,7 @@ class App(tk.Tk):
         header_font = Font(name='Segoe UI', size=11, bold=True, color='FFFFFF')
         header_fill = PatternFill(start_color='2563EB', end_color='2563EB', fill_type='solid')
 
-        ws.append([f'{self.app_name} V4.2.2 — All Students Directory ({b_label})'])
+        ws.append([f'{self.app_name} V4.3 — All Students Directory ({b_label})'])
         ws.append(['Exported On:', datetime.now().strftime('%Y-%m-%d %H:%M'), 'Batch Filter:', b_label, 'Total Students:', len(rows)])
         ws.append([])
 
@@ -3271,7 +4828,7 @@ class App(tk.Tk):
             self.refresh_all()
             messagebox.showinfo('Deleted', f'Student {name} ({sid}) has been deleted.', parent=self)
 
-    # ── Page: App Settings & Customisation (V4.2.2 Multi-Section) ──
+    # ── Page: App Settings & Customisation (V4.3 Multi-Section) ──
 
     def build_settings(self):
         settings = get_app_settings()
@@ -3362,7 +4919,7 @@ class App(tk.Tk):
         brand_card = self.card(parent)
         brand_card.pack(fill='x', pady=(0, 14))
 
-        tk.Label(brand_card, text='Brand Identity & Logo Customisation (V4.2.2)', bg=self.theme['surface'], fg=self.theme['text'],
+        tk.Label(brand_card, text='Brand Identity & Logo Customisation (V4.3)', bg=self.theme['surface'], fg=self.theme['text'],
                  font=('Segoe UI', self.font_scale['heading'], 'bold')).pack(anchor='w', padx=20, pady=(16, 2))
         tk.Label(brand_card, text='Personalize your app / institute name, Arabic title, and customize the logo with preset icons, custom symbols/emojis, or an image file.',
                  bg=self.theme['surface'], fg=self.theme['muted'], font=('Segoe UI', 9)).pack(anchor='w', padx=20, pady=(0, 14))
@@ -3546,7 +5103,7 @@ class App(tk.Tk):
             bbox.pack(anchor='w', pady=(1, 0))
             tk.Label(bbox, text=sub_val, bg=self.theme['sidebar'], fg=self.theme['muted'],
                      font=('Segoe UI', 9)).pack(side='left')
-            tk.Label(bbox, text='V4.2.2', bg=self.theme['accent_soft'], fg=self.theme['accent'],
+            tk.Label(bbox, text='V4.3', bg=self.theme['accent_soft'], fg=self.theme['accent'],
                      font=('Segoe UI', 7, 'bold'), padx=5, pady=0).pack(side='left', padx=(6, 0))
 
         app_name_var.trace_add('write', lambda *a: refresh_preview())

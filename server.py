@@ -52,7 +52,7 @@ def serve_react(path):
     return jsonify({
         'status': 'ok',
         'message': 'Noor-ul-Hifz Backend API is running. Build frontend with: npm run build in frontend/',
-        'version': '4.2.2'
+        'version': '4.3'
     })
 
 # ── API: App Settings & Brand ──────────────────────────────────────────────
@@ -206,17 +206,106 @@ def get_batch_students(name):
     if request.method == 'OPTIONS':
         return ('', 204)
     sq = request.args.get('q', '').strip()
-    stus = core.get_students_for_batch(batch_filter=name, search_query=sq)
-    return jsonify({'students': rows_to_dicts(stus), 'batch': name})
+    f_mode = request.args.get('filter_mode', 'all')
+    d_val = request.args.get('date', None)
+    s_date = request.args.get('start_date', None)
+    e_date = request.args.get('end_date', None)
+    week = request.args.get('week', None)
+    month = request.args.get('month', None)
+    year = request.args.get('year', None)
+    cat_filter = request.args.get('category', '')
+
+    stus = core.get_students_for_batch(
+        batch_filter=name,
+        search_query=sq,
+        filter_mode=f_mode,
+        date_val=d_val,
+        start_date=s_date,
+        end_date=e_date,
+        week=week,
+        month=month,
+        year=year,
+        category_filter=cat_filter
+    )
+    _, _, tf_label = core._resolve_timeframe_sql(
+        filter_mode=f_mode or 'all',
+        date_val=d_val, start_date=s_date, end_date=e_date,
+        week=week, month=month, year=year
+    )
+    cats = core.get_categories(active_only=True)
+    return jsonify({
+        'students': rows_to_dicts(stus),
+        'batch': name,
+        'timeframe_label': tf_label,
+        'categories': [{'key': c['key'], 'label': c['label']} for c in cats]
+    })
+
+@server.route('/api/batches/<name>/reorder', methods=['POST', 'OPTIONS'])
+def reorder_batch_students(name):
+    if request.method == 'OPTIONS':
+        return ('', 204)
+    data = request.json or {}
+    student_ids = data.get('student_ids', [])
+    if not isinstance(student_ids, list) or not student_ids:
+        return jsonify({'error': 'student_ids list is required'}), 400
+    core.reorder_batch_students(name, student_ids)
+    stus = core.get_students_for_batch(batch_filter=name)
+    return jsonify({'status': 'ok', 'students': rows_to_dicts(stus)})
+
+@server.route('/api/batches/<name>/reset-order', methods=['POST', 'OPTIONS'])
+def reset_batch_students_order(name):
+    if request.method == 'OPTIONS':
+        return ('', 204)
+    core.reset_batch_order(name)
+    stus = core.get_students_for_batch(batch_filter=name)
+    return jsonify({'status': 'ok', 'students': rows_to_dicts(stus)})
+
+@server.route('/api/batches/<name>/excel-matrix', methods=['GET', 'OPTIONS'])
+def get_batch_excel_matrix_api(name):
+    if request.method == 'OPTIONS':
+        return ('', 204)
+    f_mode = request.args.get('filter_mode', 'today')
+    d_val = request.args.get('date', None)
+    s_date = request.args.get('start_date', None)
+    e_date = request.args.get('end_date', None)
+    week = request.args.get('week', None)
+    month = request.args.get('month', None)
+    year = request.args.get('year', None)
+
+    res = core.get_batch_excel_matrix(
+        batch_name=name,
+        filter_mode=f_mode,
+        date_val=d_val,
+        start_date=s_date,
+        end_date=e_date,
+        week=week,
+        month=month,
+        year=year
+    )
+    return jsonify(res)
 
 @server.route('/api/batches/<name>/export', methods=['GET', 'POST', 'OPTIONS'])
 def export_batch_roster(name):
     if request.method == 'OPTIONS':
         return ('', 204)
+    data = request.args if request.method == 'GET' else (request.json or {})
+    f_mode = data.get('filter_mode', 'all')
+    d_val = data.get('date', None)
+    s_date = data.get('start_date', None)
+    e_date = data.get('end_date', None)
+    week = data.get('week', None)
+    month = data.get('month', None)
+    year = data.get('year', None)
+    cat_filter = data.get('category', '')
+
     tmp_file = tempfile.NamedTemporaryFile(suffix='.xlsx', delete=False)
     tmp_path = tmp_file.name
     tmp_file.close()
-    core.export_batch_report(name, tmp_path)
+    core.export_batch_report(
+        name, tmp_path,
+        filter_mode=f_mode, date_val=d_val, start_date=s_date, end_date=e_date,
+        week=week, month=month, year=year, category_filter=cat_filter
+    )
     clean_name = name.lower().replace(' ', '_')
     return send_file(tmp_path, as_attachment=True, download_name=f'batch_{clean_name}_roster.xlsx')
 
@@ -243,15 +332,30 @@ def unassign_batch():
     core.bulk_assign_students_batch(sids, '')
     return jsonify({'status': 'ok'})
 
-# ── API: Batch Comparative Analytics (V4.2.2) ──────────────────────────────
+# ── API: Batch Comparative Analytics (V4.3) ────────────────────────────────
 @server.route('/api/batches/analytics', methods=['GET', 'OPTIONS'])
 def get_batch_analytics():
     if request.method == 'OPTIONS':
         return ('', 204)
     tf = request.args.get('timeframe', 'month')
     custom_val = request.args.get('custom', None)
+    d_val = request.args.get('date', None)
+    s_date = request.args.get('start_date', None)
+    e_date = request.args.get('end_date', None)
+    week = request.args.get('week', None)
+    month = request.args.get('month', None)
+    year = request.args.get('year', None)
     
-    stats = core.get_batch_comparison_data(timeframe=tf, custom_val=custom_val)
+    stats = core.get_batch_comparison_data(
+        timeframe=tf, custom_val=custom_val,
+        date_val=d_val, start_date=s_date, end_date=e_date,
+        week=week, month=month, year=year
+    )
+    _, _, tf_label = core._resolve_timeframe_sql(
+        filter_mode=('today' if tf == 'day' else tf),
+        date_val=d_val or custom_val, start_date=s_date, end_date=e_date,
+        week=week, month=month or custom_val, year=year or custom_val
+    )
     cat_labels = core.get_category_labels(active_only=True)
     
     # Calculate top summary totals
@@ -262,6 +366,7 @@ def get_batch_analytics():
 
     return jsonify({
         'timeframe': tf,
+        'timeframe_label': tf_label,
         'stats': stats,
         'cat_labels': cat_labels,
         'cat_keys': list(cat_labels.keys()),
@@ -274,25 +379,33 @@ def get_batch_analytics():
         }
     })
 
-@server.route('/api/batches/analytics/export', methods=['POST', 'OPTIONS'])
+@server.route('/api/batches/analytics/export', methods=['GET', 'POST', 'OPTIONS'])
 def export_batch_analytics():
     if request.method == 'OPTIONS':
         return ('', 204)
-    data = request.json or {}
+    data = request.args if request.method == 'GET' else (request.json or {})
     tf = data.get('timeframe', 'month')
     custom_val = data.get('custom', None)
-    stats = core.get_batch_comparison_data(timeframe=tf, custom_val=custom_val)
+    d_val = data.get('date', None)
+    s_date = data.get('start_date', None)
+    e_date = data.get('end_date', None)
+    week = data.get('week', None)
+    month = data.get('month', None)
+    year = data.get('year', None)
+
+    stats = core.get_batch_comparison_data(
+        timeframe=tf, custom_val=custom_val,
+        date_val=d_val, start_date=s_date, end_date=e_date,
+        week=week, month=month, year=year
+    )
     cat_labels = core.get_category_labels(active_only=True)
     cat_keys = list(cat_labels.keys())
     
-    tf_labels = {
-        'today': 'Today',
-        'week': 'This Week',
-        'month': 'This Month',
-        'year': 'This Year',
-        'all': 'All-Time'
-    }
-    tf_lbl = tf_labels.get(tf, 'Report')
+    _, _, tf_lbl = core._resolve_timeframe_sql(
+        filter_mode=('today' if tf == 'day' else tf),
+        date_val=d_val or custom_val, start_date=s_date, end_date=e_date,
+        week=week, month=month or custom_val, year=year or custom_val
+    )
     
     tmp_file = tempfile.NamedTemporaryFile(suffix='.xlsx', delete=False)
     tmp_path = tmp_file.name
@@ -348,6 +461,8 @@ def get_students_directory():
             'student_id': s_dict['student_id'],
             'student_name': s_dict['student_name'],
             'batch_name': s_dict.get('batch_name') or 'Unassigned',
+            'age': s_dict.get('age') or '',
+            'sort_order': s_dict.get('sort_order') or 0,
             'categories': {k: s_dict.get(k, 0) for k in cat_keys}
         }
         result.append(entry)
@@ -357,6 +472,89 @@ def get_students_directory():
         'cat_labels': cat_labels,
         'cat_keys': cat_keys
     })
+
+def _resolve_temp_token(token):
+    clean_token = os.path.basename(token or '')
+    if not clean_token:
+        return None
+    tmp_path = Path(tempfile.gettempdir()) / clean_token
+    if tmp_path.exists():
+        return tmp_path
+    alt_path = Path(os.environ.get('TEMP', tempfile.gettempdir())) / clean_token
+    if alt_path.exists():
+        return alt_path
+    return None
+
+@server.route('/api/students/bulk-import/inspect', methods=['POST', 'OPTIONS'])
+def inspect_bulk_students_import():
+    if request.method == 'OPTIONS':
+        return ('', 204)
+
+    sheet_name = None
+    header_row = None
+
+    if 'file' in request.files:
+        f = request.files['file']
+        orig_name = (f.filename or '').lower()
+        suffix = '.xlsm' if orig_name.endswith('.xlsm') else '.xlsx'
+        tmp_file = tempfile.NamedTemporaryFile(suffix=suffix, delete=False)
+        tmp_path = Path(tmp_file.name)
+        tmp_file.close()
+        f.save(str(tmp_path))
+        sheet_name = request.form.get('sheet_name') or None
+        hr_raw = request.form.get('header_row')
+        header_row = int(hr_raw) if hr_raw and str(hr_raw).isdigit() else None
+    else:
+        data = request.json or {}
+        token = data.get('temp_file_token', '')
+        tmp_path = _resolve_temp_token(token)
+        if not tmp_path:
+            return jsonify({'error': 'Upload session expired or file missing. Please re-upload.'}), 400
+        sheet_name = data.get('sheet_name') or None
+        hr_raw = data.get('header_row')
+        header_row = int(hr_raw) if hr_raw and str(hr_raw).isdigit() else None
+
+    try:
+        info = core.inspect_student_excel(str(tmp_path), sheet_name=sheet_name, header_row=header_row)
+        return jsonify({
+            'status': 'ok',
+            'temp_file_token': tmp_path.name,
+            **info
+        })
+    except Exception as e:
+        return jsonify({'error': str(e)}), 400
+
+@server.route('/api/students/bulk-import/commit', methods=['POST', 'OPTIONS'])
+def commit_bulk_students_import():
+    if request.method == 'OPTIONS':
+        return ('', 204)
+    data = request.json or {}
+    tmp_path = _resolve_temp_token(data.get('temp_file_token', ''))
+    if not tmp_path:
+        return jsonify({'error': 'Import session expired or temporary file not found. Please re-upload.'}), 400
+
+    mapping = data.get('mapping', {})
+    sheet_name = data.get('sheet_name') or None
+    header_row = int(data.get('header_row') or 1)
+    has_headers = bool(data.get('has_headers', True))
+    default_batch = data.get('default_batch', '')
+
+    try:
+        res = core.bulk_import_students(
+            str(tmp_path),
+            mapping=mapping,
+            sheet_name=sheet_name,
+            header_row=header_row,
+            has_headers=has_headers,
+            default_batch=default_batch
+        )
+        try:
+            os.remove(tmp_path)
+        except Exception:
+            pass
+        return jsonify({'status': 'ok', **res})
+    except Exception as e:
+        return jsonify({'error': str(e)}), 400
 
 @server.route('/api/students/export-all', methods=['GET', 'POST', 'OPTIONS'])
 def export_all_students():
@@ -378,17 +576,17 @@ def export_all_students():
     app_st = core.get_app_settings()
     app_name = app_st.get('app_name', 'Noor-ul-Hifz')
     
-    ws.append([f'{app_name} V4.2.2 — All Students Directory ({b_filter})'])
+    ws.append([f'{app_name} V4.3 — All Students Directory ({b_filter})'])
     ws.append(['Exported On:', datetime.now().strftime('%Y-%m-%d %H:%M'), 'Batch Filter:', b_filter, 'Total Students:', len(rows)])
     ws.append([])
-    headers = ['ID', 'Student Name', 'Batch / Class'] + [cat_labels[k] for k in cat_keys]
+    headers = ['ID', 'Student Name', 'Batch / Class', 'Age'] + [cat_labels[k] for k in cat_keys]
     ws.append(headers)
     for cell in ws[4]:
         cell.font = header_font
         cell.fill = header_fill
     for r in rows:
         rd = dict(r)
-        ws.append([rd['student_id'], rd['student_name'], rd.get('batch_name') or 'Unassigned'] + [rd.get(k, 0) for k in cat_keys])
+        ws.append([rd['student_id'], rd['student_name'], rd.get('batch_name') or 'Unassigned', rd.get('age') or ''] + [rd.get(k, 0) for k in cat_keys])
     
     tmp_file = tempfile.NamedTemporaryFile(suffix='.xlsx', delete=False)
     tmp_path = tmp_file.name
@@ -456,7 +654,7 @@ def get_student_report(sid):
         'records': rows_dicts
     })
 
-@server.route('/api/students/<sid>/export', methods=['POST', 'OPTIONS'])
+@server.route('/api/students/<sid>/export', methods=['GET', 'POST', 'OPTIONS'])
 def export_student(sid):
     if request.method == 'OPTIONS':
         return ('', 204)
@@ -464,9 +662,13 @@ def export_student(sid):
     if not s_info:
         return jsonify({'error': 'Student not found'}), 404
 
-    data = request.json or {}
-    f_mode = data.get('filter_mode', 'all')
-    params = data.get('params', {})
+    if request.method == 'GET':
+        f_mode = request.args.get('filter_mode', 'all')
+        params = {k: v for k, v in request.args.items() if k != 'filter_mode'}
+    else:
+        data = request.json or {}
+        f_mode = data.get('filter_mode', 'all')
+        params = data.get('params', {})
 
     rows = core.query_student_records(sid, filter_mode=f_mode, **params)
     
@@ -479,6 +681,146 @@ def export_student(sid):
         filter_desc=f_mode, batch_name=s_info['batch_name'] or ''
     )
     return send_file(tmp_path, as_attachment=True, download_name=f'student_{sid}_report.xlsx')
+
+@server.route('/api/students/<sid>/export-pdf', methods=['GET', 'POST', 'OPTIONS'])
+def export_student_pdf(sid):
+    if request.method == 'OPTIONS':
+        return ('', 204)
+    s_info = core.get_student_batch_info(sid)
+    if not s_info:
+        return jsonify({'error': 'Student not found'}), 404
+
+    if request.method == 'GET':
+        f_mode = request.args.get('filter_mode', 'all')
+        params = {k: v for k, v in request.args.items() if k != 'filter_mode'}
+    else:
+        data = request.json or {}
+        f_mode = data.get('filter_mode', 'all')
+        params = data.get('params', {})
+
+    rows = core.query_student_records(sid, filter_mode=f_mode, **params)
+
+    tmp_file = tempfile.NamedTemporaryFile(suffix='.pdf', delete=False)
+    tmp_path = tmp_file.name
+    tmp_file.close()
+
+    core.export_student_report_pdf(
+        sid, s_info['student_name'], tmp_path, rows,
+        filter_desc=f_mode, batch_name=s_info['batch_name'] or ''
+    )
+    return send_file(tmp_path, as_attachment=True, download_name=f'student_{sid}_report.pdf', mimetype='application/pdf')
+
+# ── API: Multi-Student Category Collection (V4.3) ────────────────────────
+@server.route('/api/reports/category-students', methods=['GET', 'OPTIONS'])
+def get_category_students_api():
+    if request.method == 'OPTIONS':
+        return ('', 204)
+    cat = request.args.get('category', 'absent')
+    f_mode = request.args.get('filter_mode', 'today')
+    d_val = request.args.get('date', None)
+    s_date = request.args.get('start_date', None)
+    e_date = request.args.get('end_date', None)
+    week = request.args.get('week', None)
+    month = request.args.get('month', None)
+    year = request.args.get('year', None)
+    b_filter = request.args.get('batch', 'all')
+
+    data = core.get_category_students(
+        category_key=cat,
+        filter_mode=f_mode,
+        date_val=d_val,
+        start_date=s_date,
+        end_date=e_date,
+        week=week,
+        month=month,
+        year=year,
+        batch_filter=b_filter
+    )
+    return jsonify(data)
+
+@server.route('/api/reports/category-students/export-excel', methods=['GET', 'POST', 'OPTIONS'])
+def export_category_excel():
+    if request.method == 'OPTIONS':
+        return ('', 204)
+    data = request.args if request.method == 'GET' else (request.json or {})
+    cat = data.get('category', 'absent')
+    f_mode = data.get('filter_mode', 'today')
+    d_val = data.get('date', None)
+    s_date = data.get('start_date', None)
+    e_date = data.get('end_date', None)
+    week = data.get('week', None)
+    month = data.get('month', None)
+    year = data.get('year', None)
+    b_filter = data.get('batch', 'all')
+
+    res = core.get_category_students(
+        category_key=cat,
+        filter_mode=f_mode,
+        date_val=d_val,
+        start_date=s_date,
+        end_date=e_date,
+        week=week,
+        month=month,
+        year=year,
+        batch_filter=b_filter
+    )
+
+    tmp_file = tempfile.NamedTemporaryFile(suffix='.xlsx', delete=False)
+    tmp_path = tmp_file.name
+    tmp_file.close()
+
+    core.export_category_students_report(
+        tmp_path,
+        cat,
+        res['category_label'],
+        res['timeframe_label'],
+        res['students'],
+        batch_filter=b_filter
+    )
+    clean_cat = cat.lower().replace(' ', '_')
+    return send_file(tmp_path, as_attachment=True, download_name=f'{clean_cat}_students_report.xlsx')
+
+@server.route('/api/reports/category-students/export-pdf', methods=['GET', 'POST', 'OPTIONS'])
+def export_category_pdf():
+    if request.method == 'OPTIONS':
+        return ('', 204)
+    data = request.args if request.method == 'GET' else (request.json or {})
+    cat = data.get('category', 'absent')
+    f_mode = data.get('filter_mode', 'today')
+    d_val = data.get('date', None)
+    s_date = data.get('start_date', None)
+    e_date = data.get('end_date', None)
+    week = data.get('week', None)
+    month = data.get('month', None)
+    year = data.get('year', None)
+    b_filter = data.get('batch', 'all')
+
+    res = core.get_category_students(
+        category_key=cat,
+        filter_mode=f_mode,
+        date_val=d_val,
+        start_date=s_date,
+        end_date=e_date,
+        week=week,
+        month=month,
+        year=year,
+        batch_filter=b_filter
+    )
+
+    tmp_file = tempfile.NamedTemporaryFile(suffix='.pdf', delete=False)
+    tmp_path = tmp_file.name
+    tmp_file.close()
+
+    core.export_category_students_pdf(
+        tmp_path,
+        cat,
+        res['category_label'],
+        res['timeframe_label'],
+        res['students'],
+        batch_filter=b_filter
+    )
+    clean_cat = cat.lower().replace(' ', '_')
+    return send_file(tmp_path, as_attachment=True, download_name=f'{clean_cat}_students_report.pdf', mimetype='application/pdf')
 
 @server.route('/api/students/<sid>', methods=['DELETE', 'OPTIONS'])
 def delete_student(sid):
@@ -529,9 +871,12 @@ def preview_excel_import():
     if 'file' not in request.files:
         return jsonify({'error': 'No file uploaded'}), 400
     f = request.files['file']
+    orig_name = (f.filename or '').lower()
+    suffix = '.xlsm' if orig_name.endswith('.xlsm') else '.xlsx'
     
-    tmp_file = tempfile.NamedTemporaryFile(suffix='.xlsx', delete=False)
+    tmp_file = tempfile.NamedTemporaryFile(suffix=suffix, delete=False)
     tmp_path = tmp_file.name
+    tmp_file.close()
     f.save(tmp_path)
 
     try:
@@ -562,12 +907,14 @@ def commit_excel_import():
     token = data.get('temp_file_token', '')
     override_date = data.get('override_date', '')
 
-    tmp_path = Path(tempfile.gettempdir()) / token
-    if not tmp_path.exists():
-        return jsonify({'error': 'Import session expired. Please re-upload.'}), 400
+    tmp_path = _resolve_temp_token(token)
+    if not tmp_path:
+        return jsonify({'error': 'Import session expired or temporary file not found. Please re-upload.'}), 400
 
     try:
         log_date, recs, _ = core.read_report(str(tmp_path))
+        if not recs:
+            return jsonify({'error': 'No student records were found in the uploaded file to import.'}), 400
         target_date = override_date if override_date else (log_date.isoformat() if hasattr(log_date, 'isoformat') else str(log_date))
         core.save_records(target_date, recs)
         try:

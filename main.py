@@ -38,11 +38,15 @@ def main():
 
     url = f'http://127.0.0.1:{port}'
     app_settings = core.get_app_settings()
-    app_title = f"{app_settings.get('app_name', 'Noor-ul-Hifz')} V4.2.2 — {app_settings.get('app_subtitle', 'نور الحفظ')}"
+    app_title = f"{app_settings.get('app_name', 'Noor-ul-Hifz')} V4.3 — {app_settings.get('app_subtitle', 'نور الحفظ')}"
 
     # Try launching PyWebView native window
     try:
         import webview
+        # CRITICAL: Allow downloads so WebView2 prompts native Windows SaveFileDialog
+        webview.settings['ALLOW_DOWNLOADS'] = True
+        webview.settings['ALLOW_FILE_URLS'] = True
+
         # Create native desktop window running the React app
         window = webview.create_window(
             title=app_title,

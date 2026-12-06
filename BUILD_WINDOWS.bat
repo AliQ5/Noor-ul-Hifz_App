@@ -2,7 +2,7 @@
 setlocal
 cd /d "%~dp0"
 echo =======================================================
-echo   Noor-ul-Hifz V4.2.2 (React UI) - Windows Release Builder
+echo   Noor-ul-Hifz V4.3 (React UI) - Windows Release Builder
 echo =======================================================
 echo.
 
@@ -18,7 +18,7 @@ cd ..
 
 echo.
 echo [2/3] Installing Python Dependencies...
-python -m pip install --upgrade pyinstaller openpyxl pillow flask pywebview
+python -m pip install --upgrade pyinstaller openpyxl pillow flask pywebview reportlab
 
 echo.
 echo [3/3] Compiling Single-File Windows Executable...

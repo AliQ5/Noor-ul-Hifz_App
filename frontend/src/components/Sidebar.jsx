@@ -7,8 +7,10 @@ import {
   CalendarPlus, 
   Settings as SettingsIcon
 } from 'lucide-react';
+import { useI18n } from '../i18n';
 
 export default function Sidebar({ activeTab, setActiveTab, settings, stats, accentColor = '#4776D8' }) {
+  const { t } = useI18n();
   const brandName = settings?.app_name || 'Noor-ul-Hifz';
   const brandSub = settings?.app_subtitle || 'نور الحفظ';
   const iconType = settings?.app_icon_type || 'preset';
@@ -17,16 +19,16 @@ export default function Sidebar({ activeTab, setActiveTab, settings, stats, acce
   const iconImg = settings?.app_icon_image_path || '';
 
   const navItems = [
-    { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
-    { id: 'batches', label: 'Batches & Classes', icon: Users2, badge: stats?.batches || null },
-    { id: 'reports', label: 'Student Reports', icon: GraduationCap },
-    { id: 'all_students', label: 'All Students', icon: TableProperties, badge: stats?.students || null },
-    { id: 'daily_entry', label: 'Daily Entry & Import', icon: CalendarPlus },
-    { id: 'settings', label: 'Settings', icon: SettingsIcon },
+    { id: 'dashboard', label: t('nav_dashboard'), icon: LayoutDashboard },
+    { id: 'batches', label: t('nav_batches'), icon: Users2, badge: stats?.batches || null },
+    { id: 'reports', label: t('nav_reports'), icon: GraduationCap },
+    { id: 'all_students', label: t('nav_all_students'), icon: TableProperties, badge: stats?.students || null },
+    { id: 'daily_entry', label: t('nav_daily_entry'), icon: CalendarPlus },
+    { id: 'settings', label: t('nav_settings'), icon: SettingsIcon },
   ];
 
   return (
-    <aside className="w-64 bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 flex flex-col justify-between h-full select-none flex-shrink-0 transition-colors duration-200">
+    <aside className="w-64 bg-white dark:bg-slate-900 border-e border-slate-200 dark:border-slate-800 flex flex-col justify-between h-full select-none flex-shrink-0 transition-colors duration-200">
       <div>
         {/* Brand Header */}
         <div className="p-5 border-b border-slate-100 dark:border-slate-800/60 flex items-center gap-3">
@@ -58,7 +60,7 @@ export default function Sidebar({ activeTab, setActiveTab, settings, stats, acce
                   borderColor: `${accentColor}40` 
                 }}
               >
-                V4.2.2
+                V4.3
               </span>
             </div>
           </div>
@@ -82,7 +84,7 @@ export default function Sidebar({ activeTab, setActiveTab, settings, stats, acce
               >
                 <div className="flex items-center gap-3">
                   <Icon className={`w-4 h-4 transition-transform ${isActive ? 'scale-110' : 'group-hover:scale-105'}`} />
-                  <span>{item.label}</span>
+                  <span className="truncate">{item.label}</span>
                 </div>
                 {item.badge !== null && item.badge !== undefined && (
                   <span className={`text-[11px] font-semibold px-2 py-0.5 rounded-full ${
@@ -105,11 +107,11 @@ export default function Sidebar({ activeTab, setActiveTab, settings, stats, acce
           <div className="flex items-center gap-2">
             <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
             <span className="text-xs font-medium text-slate-600 dark:text-slate-300">
-              Offline Storage
+              {t('offline_storage')}
             </span>
           </div>
           <span className="text-[11px] font-semibold text-slate-400">
-            {stats?.size_kb ? `${stats.size_kb} KB` : 'Ready'}
+            {stats?.size_kb ? `${stats.size_kb} KB` : t('ready')}
           </span>
         </div>
       </div>

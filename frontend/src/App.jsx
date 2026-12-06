@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import Sidebar from './components/Sidebar';
 import Header from './components/Header';
 import Dashboard from './pages/Dashboard';
@@ -8,10 +8,11 @@ import AllStudents from './pages/AllStudents';
 import DailyEntry from './pages/DailyEntry';
 import Settings from './pages/Settings';
 import { getSettings, saveSettings } from './api';
+import { I18nProvider, LANGUAGES, TRANSLATIONS } from './i18n';
 
 export default function App() {
   const [activeTab, setActiveTab] = useState('dashboard');
-  
+
   // Theme mode: dark / light
   const [darkMode, setDarkModeState] = useState(() => {
     const saved = localStorage.getItem('noor_theme');
@@ -24,10 +25,15 @@ export default function App() {
     return localStorage.getItem('noor_accent') || '#4776D8';
   });
 
+  // UI Language: 'en' | 'ar' | 'ur' | 'zh'
+  const [language, setLanguageState] = useState(() => {
+    const saved = localStorage.getItem('noor_lang');
+    return TRANSLATIONS[saved] ? saved : 'en';
+  });
+
   const [settings, setSettings] = useState(null);
   const [stats, setStats] = useState(null);
 
-  // Apply dark mode class immediately to <html> and <body>
   const applyTheme = (isDark) => {
     if (isDark) {
       document.documentElement.classList.add('dark');
@@ -40,16 +46,23 @@ export default function App() {
     }
   };
 
-  // Apply accent color CSS variables immediately
   const applyAccent = (hex) => {
     if (!hex) return;
     document.documentElement.style.setProperty('--accent-color', hex);
-    // Calculate 15% opacity version for soft backgrounds
     const r = parseInt(hex.slice(1, 3), 16) || 71;
     const g = parseInt(hex.slice(3, 5), 16) || 118;
     const b = parseInt(hex.slice(5, 7), 16) || 216;
     document.documentElement.style.setProperty('--accent-soft', `rgba(${r}, ${g}, ${b}, 0.15)`);
     localStorage.setItem('noor_accent', hex);
+  };
+
+  const applyLanguage = (code) => {
+    const valid = TRANSLATIONS[code] ? code : 'en';
+    const meta = LANGUAGES.find((l) => l.code === valid) || LANGUAGES[0];
+    document.documentElement.setAttribute('lang', valid);
+    document.documentElement.setAttribute('dir', meta.dir);
+    document.body.setAttribute('dir', meta.dir);
+    localStorage.setItem('noor_lang', valid);
   };
 
   const setDarkMode = (val) => {
@@ -65,9 +78,17 @@ export default function App() {
     saveSettings({ accent_color: hex }).catch(() => {});
   };
 
+  const setLanguage = useCallback((code) => {
+    const valid = TRANSLATIONS[code] ? code : 'en';
+    setLanguageState(valid);
+    applyLanguage(valid);
+    saveSettings({ language: valid }).catch(() => {});
+  }, []);
+
   useEffect(() => {
     applyTheme(darkMode);
     applyAccent(accentColor);
+    applyLanguage(language);
   }, []);
 
   useEffect(() => {
@@ -88,6 +109,10 @@ export default function App() {
           setAccentColorState(res.settings.accent_color);
           applyAccent(res.settings.accent_color);
         }
+        if (res.settings.language && TRANSLATIONS[res.settings.language]) {
+          setLanguageState(res.settings.language);
+          applyLanguage(res.settings.language);
+        }
       }
       if (res.stats) {
         setStats(res.stats);
@@ -97,86 +122,75 @@ export default function App() {
     }
   };
 
+  const dict = TRANSLATIONS[language] || TRANSLATIONS.en;
   const getPageMeta = () => {
     switch (activeTab) {
       case 'dashboard':
-        return {
-          title: 'Dashboard & Quick Overview',
-          subtitle: 'Welcome to Noor-ul-Hifz. Monitor daily memorization and attendance.'
-        };
+        return { title: dict.page_dashboard_title, subtitle: dict.page_dashboard_sub };
       case 'batches':
-        return {
-          title: 'Study Batches & Class Rosters',
-          subtitle: 'Manage student classes, assign students, and compare batch progress.'
-        };
+        return { title: dict.page_batches_title, subtitle: dict.page_batches_sub };
       case 'reports':
-        return {
-          title: 'Collect Student Report',
-          subtitle: 'Comprehensive performance evaluation, visual score badge, and attendance streak.'
-        };
+        return { title: dict.page_reports_title, subtitle: dict.page_reports_sub };
       case 'all_students':
-        return {
-          title: 'All Students Directory',
-          subtitle: 'Filter cumulative category totals, search, and assign students across batches.'
-        };
+        return { title: dict.page_all_students_title, subtitle: dict.page_all_students_sub };
       case 'daily_entry':
-        return {
-          title: 'Daily Attendance & Recitation Entry',
-          subtitle: 'Log individual student marks manually or import full teacher Excel sheets.'
-        };
+        return { title: dict.page_daily_entry_title, subtitle: dict.page_daily_entry_sub };
       case 'settings':
-        return {
-          title: 'App Settings & Customisation',
-          subtitle: 'Brand identity, themes, Excel mapping, categories, and database maintenance.'
-        };
+        return { title: dict.page_settings_title, subtitle: dict.page_settings_sub };
       default:
         return { title: 'Noor-ul-Hifz', subtitle: '' };
     }
   };
 
   const meta = getPageMeta();
+  const dir = (LANGUAGES.find((l) => l.code === language) || LANGUAGES[0]).dir;
 
   return (
-    <div className="flex w-screen h-screen overflow-hidden bg-slate-50 dark:bg-slate-950 text-slate-800 dark:text-slate-100 font-sans transition-colors duration-200">
-      <Sidebar
-        activeTab={activeTab}
-        setActiveTab={setActiveTab}
-        settings={settings}
-        stats={stats}
-        accentColor={accentColor}
-      />
-
-      <main className="flex-1 flex flex-col h-full overflow-hidden">
-        <Header
-          title={meta.title}
-          subtitle={meta.subtitle}
-          darkMode={darkMode}
-          setDarkMode={setDarkMode}
+    <I18nProvider lang={language} setLanguage={setLanguage}>
+      <div
+        dir={dir}
+        className="flex w-screen h-screen overflow-hidden bg-slate-50 dark:bg-slate-950 text-slate-800 dark:text-slate-100 font-sans transition-colors duration-200"
+      >
+        <Sidebar
+          activeTab={activeTab}
+          setActiveTab={setActiveTab}
           settings={settings}
+          stats={stats}
           accentColor={accentColor}
         />
 
-        <div className="flex-1 flex overflow-hidden">
-          {activeTab === 'dashboard' && <Dashboard setActiveTab={setActiveTab} accentColor={accentColor} />}
-          {activeTab === 'batches' && <Batches accentColor={accentColor} />}
-          {activeTab === 'reports' && <StudentReports accentColor={accentColor} />}
-          {activeTab === 'all_students' && <AllStudents setActiveTab={setActiveTab} accentColor={accentColor} />}
-          {activeTab === 'daily_entry' && <DailyEntry onEntrySaved={loadInitialSettings} accentColor={accentColor} />}
-          {activeTab === 'settings' && (
-            <Settings
-              settings={settings}
-              onSettingsUpdated={(newSt) => {
-                setSettings(newSt);
-                loadInitialSettings();
-              }}
-              darkMode={darkMode}
-              setDarkMode={setDarkMode}
-              accentColor={accentColor}
-              setAccentColor={setAccentColor}
-            />
-          )}
-        </div>
-      </main>
-    </div>
+        <main className="flex-1 flex flex-col h-full overflow-hidden">
+          <Header
+            title={meta.title}
+            subtitle={meta.subtitle}
+            darkMode={darkMode}
+            setDarkMode={setDarkMode}
+            settings={settings}
+            accentColor={accentColor}
+          />
+
+          <div className="flex-1 flex overflow-hidden">
+            {activeTab === 'dashboard' && <Dashboard setActiveTab={setActiveTab} accentColor={accentColor} />}
+            {activeTab === 'batches' && <Batches accentColor={accentColor} />}
+            {activeTab === 'reports' && <StudentReports accentColor={accentColor} />}
+            {activeTab === 'all_students' && <AllStudents setActiveTab={setActiveTab} accentColor={accentColor} />}
+            {activeTab === 'daily_entry' && <DailyEntry onEntrySaved={loadInitialSettings} accentColor={accentColor} />}
+            {activeTab === 'settings' && (
+              <Settings
+                settings={settings}
+                onSettingsUpdated={(newSt) => {
+                  setSettings(newSt);
+                  loadInitialSettings();
+                }}
+                darkMode={darkMode}
+                setDarkMode={setDarkMode}
+                accentColor={accentColor}
+                setAccentColor={setAccentColor}
+              />
+            )}
+          </div>
+        </main>
+      </div>
+    </I18nProvider>
   );
 }
