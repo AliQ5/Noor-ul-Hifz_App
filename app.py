@@ -1292,6 +1292,17 @@ def read_report(path):
     for c in categories:
         cat_lookup[c['key'].lower()] = c['key']
         cat_lookup[c['label'].lower()] = c['key']
+    # Common English/Urdu/Arabic aliases for category headers
+    cat_aliases = {
+        'absent': 'absent', 'absents': 'absent', 'absence': 'absent', 'غیر حاضر': 'absent', 'غائب': 'absent',
+        'takheer': 'takheer', 'takhir': 'takheer', 'late': 'takheer', 'تاخیر': 'takheer',
+        'sabaq': 'sabaq', 'sabq': 'sabaq', 'سبق': 'sabaq', 'سبق ناغہ': 'sabaq',
+        'sabaqi': 'sabaqi', 'sabqi': 'sabaqi', 'سبقی': 'sabaqi', 'سبقی ناغہ': 'sabaqi',
+        'manzil': 'manzil', 'منزل': 'manzil', 'منزل ناغہ': 'manzil',
+    }
+    for ak, av in cat_aliases.items():
+        if av in cat_keys and ak not in cat_lookup:
+            cat_lookup[ak] = av
 
     configured_sheet = settings.get('sheet_name', 'یومیہ رپورٹ').strip()
     date_cell  = settings.get('date_cell', 'G1').strip().upper()
@@ -1401,30 +1412,31 @@ def read_report(path):
             status_col = status_col[0] if status_col else None
             cat_cols = {k: v.split(':')[1] for k, v in col_mapping.items() if v.startswith('cat:')}
 
-            for r in range(header_row_idx + 1, (ws.max_row or 500) + 1):
-                sid = norm(ws.cell(row=r, column=id_col).value)
-                if not sid:
-                    continue
-                name = norm(ws.cell(row=r, column=name_col).value) if name_col else f'Student {sid}'
-                if not name:
-                    name = f'Student {sid}'
+            if cat_cols or status_col:
+                for r in range(header_row_idx + 1, (ws.max_row or 500) + 1):
+                    sid = norm(ws.cell(row=r, column=id_col).value)
+                    if not sid:
+                        continue
+                    name = norm(ws.cell(row=r, column=name_col).value) if name_col else f'Student {sid}'
+                    if not name:
+                        name = f'Student {sid}'
 
-                if sid not in found:
-                    found[sid] = {'student_id': sid, 'student_name': name, **{k: 0 for k in cat_keys}}
+                    if sid not in found:
+                        found[sid] = {'student_id': sid, 'student_name': name, **{k: 0 for k in cat_keys}}
 
-                for c_idx, c_key in cat_cols.items():
-                    cell_v = ws.cell(row=r, column=c_idx).value
-                    if cell_v is not None and str(cell_v).strip() not in ('', '0', 'false', 'False', 'no', 'No', '-', 'N/A'):
-                        found[sid][c_key] = 1
-                        counts[c_key] += 1
+                    for c_idx, c_key in cat_cols.items():
+                        cell_v = ws.cell(row=r, column=c_idx).value
+                        if cell_v is not None and str(cell_v).strip() not in ('', '0', 'false', 'False', 'no', 'No', '-', 'N/A'):
+                            found[sid][c_key] = 1
+                            counts[c_key] += 1
 
-                if status_col:
-                    stat_v = norm(ws.cell(row=r, column=status_col).value)
-                    if stat_v:
-                        matched_key = cat_lookup.get(stat_v.lower())
-                        if matched_key:
-                            found[sid][matched_key] = 1
-                            counts[matched_key] += 1
+                    if status_col:
+                        stat_v = norm(ws.cell(row=r, column=status_col).value)
+                        if stat_v:
+                            matched_key = cat_lookup.get(stat_v.lower())
+                            if matched_key:
+                                found[sid][matched_key] = 1
+                                counts[matched_key] += 1
 
         # 4. Strategy 2: Traditional Configured Section/Row Range Blocks
         if not found:
